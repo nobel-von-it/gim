@@ -64,6 +64,7 @@ gim check               Check cached repositories
   -q, --quiet           Print nothing; return exit code only
       --short           Print only the number of problem repositories
       --paths           Print only absolute paths of problem repositories
+gim info [--fetch] <name>  Show full state of one cached repository by name
 gim pull                Safe pull (clean repos only, ff-only)
   -a, --all             Include up-to-date and foreign repositories
   -q, --quiet           Print nothing; return exit code only
@@ -79,6 +80,8 @@ gim help                Show help
 gim --help              Show help
 gim --version           Print version
 ```
+
+`gim info <name>` looks up a cached repository by its directory name and prints its path, owner, `HEAD`, branch, upstream, ahead/behind counts, detailed change counters, stash count and remotes. It includes foreign repositories too. An unknown or ambiguous name is an argument error (exit code `2`). Add `-f, --fetch` to refresh remote-tracking refs before showing the state.
 
 Exit codes:
 

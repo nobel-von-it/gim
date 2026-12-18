@@ -98,6 +98,10 @@ fn run() -> Result<ExitCode, GimError> {
             let rest: Vec<String> = args.collect();
             cmd_pull(rest)
         }
+        "info" => {
+            let rest: Vec<String> = args.collect();
+            cmd_info(&rest)
+        }
         "help" | "-h" | "--help" => {
             print_help();
             Ok(ExitCode::from(0))
@@ -308,6 +312,97 @@ fn cmd_check(args: Vec<String>) -> Result<ExitCode, GimError> {
     }
 }
 
+fn cmd_info(args: &[String]) -> Result<ExitCode, GimError> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print_help();
+        return Ok(ExitCode::from(0));
+    }
+
+    let mut fetch = false;
+    let mut names = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "-f" | "--fetch" => fetch = true,
+            _ if arg.starts_with('-') => {
+                return Err(GimError::Args(format!("unknown flag for info: {arg}")));
+            }
+            _ => names.push(arg.clone()),
+        }
+    }
+    if names.len() != 1 {
+        return Err(GimError::Args(
+            "usage: gim info [--fetch] <name>".to_string(),
+        ));
+    }
+    let name = &names[0];
+
+    let config_path = config::default_config_path()?;
+    let config = config::load_config(&config_path)?;
+    let cache_path = config::default_cache_path()?;
+    let repos = scanner::read_cache(&cache_path)?;
+    let matches: Vec<&PathBuf> = repos
+        .iter()
+        .filter(|path| path.file_name().and_then(|n| n.to_str()) == Some(name.as_str()))
+        .collect();
+
+    if matches.is_empty() {
+        return Err(GimError::Args(format!(
+            "repository not found: {name} (run `gim scan` to refresh the cache)"
+        )));
+    }
+    if matches.len() > 1 {
+        let paths = matches
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(GimError::Args(format!(
+            "ambiguous repository name: {name}; matches: {paths}"
+        )));
+    }
+
+    let path = matches[0].clone();
+    let reports = runner::run_check(
+        std::slice::from_ref(&path),
+        1,
+        fetch,
+        Duration::from_secs(config.timeout_secs),
+        &config.user_names,
+        true,
+    );
+    let report = reports
+        .into_iter()
+        .next()
+        .ok_or_else(|| GimError::Git("no report produced for repository".to_string()))?;
+
+    let remotes = if path.exists() {
+        git::remotes(&path)?
+    } else {
+        Vec::new()
+    };
+    let head = if path.exists() {
+        git::rev_parse_head(&path).ok()
+    } else {
+        None
+    };
+
+    let mut stdout = std::io::stdout();
+    output::print_info(
+        &report,
+        head.as_deref(),
+        &remotes,
+        &config.user_names,
+        &mut stdout,
+    )
+    .map_err(|e| GimError::Io(format!("failed to write output: {e}")))?;
+
+    if report.is_problem() {
+        Ok(ExitCode::from(1))
+    } else {
+        Ok(ExitCode::from(0))
+    }
+}
+
 fn cmd_pull(args: Vec<String>) -> Result<ExitCode, GimError> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print_help();
@@ -385,6 +480,7 @@ fn print_help() {
     println!("Usage:");
     println!("  gim                 Check cached repos (default)");
     println!("  gim check [options] Check cached repos");
+    println!("  gim info [options] <name>  Show full state of one cached repo");
     println!("  gim pull [options]  Safely pull clean repos (ff-only)");
     println!("  gim init <root>...  Create config with existing root directories");
     println!("  gim scan            Scan roots from config and update cache");
@@ -400,6 +496,9 @@ fn print_help() {
     println!("  -q, --quiet         No output, exit code only (0=clean, 1=problems)");
     println!("      --short         Print only problem count");
     println!("      --paths         Print only absolute paths of problem repos");
+    println!();
+    println!("Info options:");
+    println!("  -f, --fetch         Fetch remotes before showing status");
     println!();
     println!("Pull options:");
     println!("  -a, --all           Include up-to-date and foreign repos");

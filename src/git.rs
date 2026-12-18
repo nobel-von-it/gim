@@ -16,6 +16,7 @@ pub enum Branch {
 pub struct RepoStatus {
     pub branch: Branch,
     pub has_upstream: bool,
+    pub upstream: Option<String>,
     pub ahead: usize,
     pub behind: usize,
     pub staged: usize,
@@ -110,22 +111,36 @@ pub fn global_user_name(home: &Path) -> Vec<String> {
     }
 }
 
-/// All configured remote URLs of a repository (ssh, https, local paths).
-pub fn remote_urls(repo: &Path) -> Result<Vec<String>, GimError> {
+/// Configured remotes as `(name, url)` pairs (ssh, https, local paths).
+pub fn remotes(repo: &Path) -> Result<Vec<(String, String)>, GimError> {
     let output = run_git(repo, &["config", "--get-regexp", "^remote\\..*\\.url$"])?;
     if !output.status.success() {
         return Ok(Vec::new());
     }
-    let mut urls = Vec::new();
+    let mut found = Vec::new();
     for line in String::from_utf8_lossy(&output.stdout).lines() {
-        if let Some((_, url)) = line.split_once(' ') {
-            let url = url.trim();
-            if !url.is_empty() {
-                urls.push(url.to_string());
-            }
+        let Some((key, url)) = line.split_once(' ') else {
+            continue;
+        };
+        let Some(name) = key
+            .strip_prefix("remote.")
+            .and_then(|value| value.strip_suffix(".url"))
+        else {
+            continue;
+        };
+        let url = url.trim();
+        if !name.is_empty() && !url.is_empty() {
+            found.push((name.to_string(), url.to_string()));
         }
     }
-    Ok(urls)
+    found.sort();
+    found.dedup();
+    Ok(found)
+}
+
+/// All configured remote URLs of a repository (ssh, https, local paths).
+pub fn remote_urls(repo: &Path) -> Result<Vec<String>, GimError> {
+    Ok(remotes(repo)?.into_iter().map(|(_, url)| url).collect())
 }
 
 /// Extracts the owner (first path segment after the host) from a git URL.
@@ -369,6 +384,7 @@ pub fn pull_ff_only(repo: &Path, timeout: Duration) -> Result<PullResult, GimErr
 pub fn parse_porcelain_v2(input: &str) -> Result<RepoStatus, GimError> {
     let mut branch: Option<Branch> = None;
     let mut has_upstream = false;
+    let mut upstream: Option<String> = None;
     let mut ahead: usize = 0;
     let mut behind: usize = 0;
     let mut staged: usize = 0;
@@ -385,6 +401,7 @@ pub fn parse_porcelain_v2(input: &str) -> Result<RepoStatus, GimError> {
                 rest,
                 &mut branch,
                 &mut has_upstream,
+                &mut upstream,
                 &mut ahead,
                 &mut behind,
             )?;
@@ -427,6 +444,7 @@ pub fn parse_porcelain_v2(input: &str) -> Result<RepoStatus, GimError> {
     Ok(RepoStatus {
         branch,
         has_upstream,
+        upstream,
         ahead,
         behind,
         staged,
@@ -441,6 +459,7 @@ fn parse_branch_header(
     rest: &str,
     branch: &mut Option<Branch>,
     has_upstream: &mut bool,
+    upstream: &mut Option<String>,
     ahead: &mut usize,
     behind: &mut usize,
 ) -> Result<(), GimError> {
@@ -450,8 +469,9 @@ fn parse_branch_header(
         } else {
             *branch = Some(Branch::Named(value.to_string()));
         }
-    } else if rest.strip_prefix("branch.upstream ").is_some() {
+    } else if let Some(value) = rest.strip_prefix("branch.upstream ") {
         *has_upstream = true;
+        *upstream = Some(value.to_string());
     } else if let Some(value) = rest.strip_prefix("branch.ab ") {
         // e.g. "+3 -2"
         for token in value.split_whitespace() {
@@ -505,6 +525,7 @@ mod tests {
         let status = parse_porcelain_v2(input).unwrap();
         assert_eq!(status.branch, Branch::Named("main".to_string()));
         assert!(status.has_upstream);
+        assert_eq!(status.upstream.as_deref(), Some("origin/main"));
         assert_eq!(status.ahead, 0);
         assert_eq!(status.behind, 0);
         assert!(!status.is_dirty());
@@ -523,6 +544,7 @@ mod tests {
 ? untracked.txt
 ";
         let status = parse_porcelain_v2(input).unwrap();
+        assert_eq!(status.upstream.as_deref(), Some("origin/feat/test"));
         assert_eq!(status.ahead, 3);
         assert_eq!(status.behind, 2);
         assert_eq!(status.staged, 1);

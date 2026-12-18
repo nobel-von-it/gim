@@ -1,4 +1,4 @@
-use crate::git::Branch;
+use crate::git::{self, Branch, RepoStatus};
 use crate::runner::{CheckState, PullReport, PullState, RepoReport};
 use std::env;
 use std::io::{self, IsTerminal, Write};
@@ -175,6 +175,128 @@ pub fn print_pull_reports(
     let lines = format_drafts(&drafts, color, width);
     print_lines(&lines, out, width)?;
     Ok(problem_count)
+}
+
+/// Detailed, machine-readable information about a single repository.
+pub fn print_info(
+    report: &RepoReport,
+    head: Option<&str>,
+    remotes: &[(String, String)],
+    user_names: &[String],
+    out: &mut dyn Write,
+) -> io::Result<()> {
+    let label = |text: &str| format!("{text:<12}");
+    writeln!(
+        out,
+        "{}{}",
+        label("Repository:"),
+        display_name(&report.path)
+    )?;
+    writeln!(out, "{}{}", label("Path:"), report.path.display())?;
+    writeln!(
+        out,
+        "{}{}",
+        label("Owner:"),
+        if report.foreign { "foreign" } else { "ours" }
+    )?;
+
+    match &report.state {
+        CheckState::Missing => {
+            writeln!(out, "{}missing (path does not exist)", label("State:"))?;
+        }
+        CheckState::Error(msg) => {
+            writeln!(out, "{}error", label("State:"))?;
+            writeln!(out, "{}{}", label("Error:"), msg)?;
+        }
+        CheckState::Timeout(msg) => {
+            writeln!(out, "{}timeout", label("State:"))?;
+            writeln!(out, "{}{}", label("Error:"), msg)?;
+        }
+        CheckState::Status(status) => {
+            writeln!(
+                out,
+                "{}{}",
+                label("HEAD:"),
+                head.unwrap_or("(no commits yet)")
+            )?;
+            let branch = match &status.branch {
+                Branch::Named(name) => name.as_str(),
+                Branch::Detached => "(detached HEAD)",
+            };
+            writeln!(out, "{}{}", label("Branch:"), branch)?;
+            writeln!(
+                out,
+                "{}{}",
+                label("Upstream:"),
+                status.upstream.as_deref().unwrap_or("(none)")
+            )?;
+            writeln!(
+                out,
+                "{}ahead {}, behind {}",
+                label("Tracking:"),
+                status.ahead,
+                status.behind
+            )?;
+            writeln!(out, "{}{}", label("State:"), info_state(status))?;
+            writeln!(
+                out,
+                "{}staged {}, unstaged {}, untracked {}, conflicts {}",
+                label("Changes:"),
+                status.staged,
+                status.unstaged,
+                status.untracked,
+                status.conflicts
+            )?;
+            writeln!(out, "{}{}", label("Stashes:"), status.stash_count)?;
+        }
+    }
+
+    if remotes.is_empty() {
+        writeln!(out, "{}(none)", label("Remotes:"))?;
+    } else {
+        writeln!(out, "Remotes:")?;
+        for (name, url) in remotes {
+            let owner_text = match git::remote_owner(url) {
+                None => "(local path)".to_string(),
+                Some(owner) if user_names.is_empty() => owner.to_string(),
+                Some(owner) if user_names.iter().any(|n| n.eq_ignore_ascii_case(owner)) => {
+                    format!("{owner} (ours)")
+                }
+                Some(owner) => format!("{owner} (foreign)"),
+            };
+            writeln!(out, "  {name} = {url} [owner: {owner_text}]")?;
+        }
+    }
+    Ok(())
+}
+
+fn info_state(status: &RepoStatus) -> String {
+    if status.is_clean() {
+        return "clean".to_string();
+    }
+    let mut parts = Vec::new();
+    if matches!(status.branch, Branch::Detached) {
+        parts.push("detached HEAD".to_string());
+    }
+    if !status.has_upstream {
+        parts.push("no upstream".to_string());
+    }
+    if status.ahead > 0 {
+        parts.push(format!("ahead {}", status.ahead));
+    }
+    if status.behind > 0 {
+        parts.push(format!("behind {}", status.behind));
+    }
+    if status.is_dirty() {
+        parts.push("dirty".to_string());
+    }
+    if status.stash_count > 0 {
+        parts.push(format!("stash {}", status.stash_count));
+    }
+    if parts.is_empty() {
+        parts.push("not clean".to_string());
+    }
+    parts.join(", ")
 }
 
 fn print_lines(lines: &[Line], out: &mut dyn Write, terminal: usize) -> io::Result<()> {
@@ -587,6 +709,11 @@ mod tests {
         let status = RepoStatus {
             branch: Branch::Named("main".to_string()),
             has_upstream: !no_upstream,
+            upstream: if no_upstream {
+                None
+            } else {
+                Some("origin/main".to_string())
+            },
             ahead: 0,
             behind: 0,
             staged: 0,
