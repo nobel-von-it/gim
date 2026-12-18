@@ -156,7 +156,7 @@ fn test_check_all_clean_exit_0() {
     commit_file(&repo, "f.txt", "hi\n", "init");
     git(&repo, &["push", "-u", "origin", "main"]);
 
-    write_config(&xdg_config, &[tmp.path().join("dummy")], 4);
+    write_config(&xdg_config, &[tmp.path().to_path_buf()], 4);
     write_cache(&xdg_cache, &[repo.clone()]);
 
     let out = run_gim(&home, &xdg_config, &xdg_cache, &["check"]);

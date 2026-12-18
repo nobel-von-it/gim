@@ -143,17 +143,23 @@ pub fn parse_config(content: &str, home: &Path) -> Result<Config, GimError> {
         let value = value.trim();
         match key {
             "roots" => {
-                config.roots = parse_string_array(value, line_no + 1)?
-                    .into_iter()
-                    .map(|s| expand_tilde(&s, home))
-                    .collect();
+                let mut roots = Vec::new();
+                for s in parse_string_array(value, line_no + 1)? {
+                    let path = expand_tilde(&s, home);
+                    validate_existing_dir(&path).map_err(|e| add_line_context(e, line_no + 1))?;
+                    roots.push(path);
+                }
+                config.roots = roots;
                 seen_roots = true;
             }
             "ignore" => {
-                config.ignore = parse_string_array(value, line_no + 1)?
-                    .into_iter()
-                    .map(|s| expand_tilde(&s, home))
-                    .collect();
+                let mut ignore = Vec::new();
+                for s in parse_string_array(value, line_no + 1)? {
+                    let path = expand_tilde(&s, home);
+                    validate_existing_path(&path).map_err(|e| add_line_context(e, line_no + 1))?;
+                    ignore.push(path);
+                }
+                config.ignore = ignore;
                 seen_ignore = true;
             }
             "ignore_dirs" => {
@@ -199,6 +205,14 @@ pub fn parse_config(content: &str, home: &Path) -> Result<Config, GimError> {
         return Err(GimError::Config("roots must not be empty".to_string()));
     }
     Ok(config)
+}
+
+fn add_line_context(err: GimError, line_no: usize) -> GimError {
+    match err {
+        GimError::Config(msg) => GimError::Config(format!("line {line_no}: {msg}")),
+        GimError::Io(msg) => GimError::Io(format!("line {line_no}: {msg}")),
+        other => other,
+    }
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -322,40 +336,121 @@ pub fn expand_tilde(s: &str, home: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// Checks that the path exists. Missing paths are configuration errors,
+/// while other access failures are reported as I/O errors.
+pub fn validate_existing_path(path: &Path) -> Result<(), GimError> {
+    validate_path(path, false)
+}
+
+/// Same as [`validate_existing_path`], but also requires a directory
+/// (roots must be traversable by the scanner).
+pub fn validate_existing_dir(path: &Path) -> Result<(), GimError> {
+    validate_path(path, true)
+}
+
+fn validate_path(path: &Path, require_dir: bool) -> Result<(), GimError> {
+    match fs::metadata(path) {
+        Ok(meta) => {
+            if require_dir && !meta.is_dir() {
+                return Err(GimError::Config(format!(
+                    "path is not a directory: {}",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(GimError::Config(format!(
+            "path does not exist: {}",
+            path.display()
+        ))),
+        Err(e) => Err(GimError::Io(format!(
+            "failed to access {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
 pub fn normalize_input_path(path: &Path) -> Result<PathBuf, GimError> {
     let home = home_dir()?;
     let as_str = path.to_string_lossy();
     let expanded = expand_tilde(&as_str, &home);
-    if expanded.is_absolute() {
-        Ok(expanded)
+    let normalized = if expanded.is_absolute() {
+        expanded
     } else {
         let cwd = env::current_dir()
             .map_err(|e| GimError::Io(format!("failed to get current dir: {e}")))?;
-        Ok(cwd.join(expanded))
-    }
+        cwd.join(expanded)
+    };
+    validate_existing_path(&normalized)?;
+    Ok(normalized)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "gim_config_test_{prefix}_{}_{nanos}_{n}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn config_string(roots: &[&Path], ignore: &[&Path]) -> String {
+        let render = |paths: &[&Path]| {
+            paths
+                .iter()
+                .map(|p| format!("\"{}\"", p.display()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        format!(
+            "roots = [{}]\nignore = [{}]\n",
+            render(roots),
+            render(ignore)
+        )
+    }
 
     #[test]
     fn test_parse_valid_config() {
-        let home = PathBuf::from("/home/test");
-        let input = r#"
-# comment
-roots = ["~/code", "/tmp/work"]
-ignore = ["/tmp/work/old"]
-ignore_dirs = [".cache", "target"]
-timeout_secs = 20
-jobs = 4
-"#;
-        let cfg = parse_config(input, &home).unwrap();
-        assert_eq!(
-            cfg.roots,
-            vec![PathBuf::from("/home/test/code"), PathBuf::from("/tmp/work")]
+        let tmp = TempDir::new("valid");
+        let home = tmp.path().join("home");
+        let code = home.join("code");
+        let work = tmp.path().join("work");
+        let old = work.join("old");
+        fs::create_dir_all(&code).unwrap();
+        fs::create_dir_all(&old).unwrap();
+
+        let input = format!(
+            "# comment\nroots = [\"~/code\", \"{}\"]\nignore = [\"{}\"]\nignore_dirs = [\".cache\", \"target\"]\ntimeout_secs = 20\njobs = 4\n",
+            work.display(),
+            old.display()
         );
-        assert_eq!(cfg.ignore, vec![PathBuf::from("/tmp/work/old")]);
+        let cfg = parse_config(&input, &home).unwrap();
+        assert_eq!(cfg.roots, vec![code, work]);
+        assert_eq!(cfg.ignore, vec![old]);
         assert_eq!(
             cfg.ignore_dirs,
             vec![".cache".to_string(), "target".to_string()]
@@ -366,10 +461,12 @@ jobs = 4
 
     #[test]
     fn test_parse_minimal_config_defaults() {
-        let home = PathBuf::from("/home/test");
-        let input = "roots = [\"/tmp/code\"]\n";
-        let cfg = parse_config(input, &home).unwrap();
-        assert_eq!(cfg.roots, vec![PathBuf::from("/tmp/code")]);
+        let tmp = TempDir::new("minimal");
+        let root = tmp.path().join("code");
+        fs::create_dir_all(&root).unwrap();
+        let input = format!("roots = [\"{}\"]\n", root.display());
+        let cfg = parse_config(&input, tmp.path()).unwrap();
+        assert_eq!(cfg.roots, vec![root]);
         assert!(cfg.ignore.is_empty());
         assert_eq!(
             cfg.ignore_dirs,
@@ -381,20 +478,78 @@ jobs = 4
 
     #[test]
     fn test_parse_invalid_config_returns_err() {
-        let home = PathBuf::from("/home/test");
-        let bad1 = "roots = [\"/tmp/code\"";
-        let err1 = parse_config(bad1, &home).unwrap_err();
+        let tmp = TempDir::new("invalid");
+        let root = tmp.path().join("code");
+        fs::create_dir_all(&root).unwrap();
+        let bad1 = format!("roots = [\"{}\"\n", root.display());
+        let err1 = parse_config(&bad1, tmp.path()).unwrap_err();
         match err1 {
             GimError::Config(_) => {}
             other => panic!("expected Config error, got {other:?}"),
         }
 
-        let bad2 = "roots = [\"/tmp/code\"]\ntimeout_secs = \"abc\"\n";
-        let err2 = parse_config(bad2, &home).unwrap_err();
+        let bad2 = format!("roots = [\"{}\"]\ntimeout_secs = \"abc\"\n", root.display());
+        let err2 = parse_config(&bad2, tmp.path()).unwrap_err();
         match err2 {
             GimError::Config(_) => {}
             other => panic!("expected Config error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_parse_config_rejects_missing_root() {
+        let tmp = TempDir::new("missing_root");
+        let root = tmp.path().join("nope");
+        let input = config_string(&[&root], &[]);
+        let err = parse_config(&input, tmp.path()).unwrap_err();
+        assert!(matches!(err, GimError::Config(_)));
+        let msg = err.to_string();
+        assert!(msg.contains("line 1"), "{msg}");
+        assert!(msg.contains("does not exist"), "{msg}");
+        assert!(msg.contains(&root.display().to_string()), "{msg}");
+    }
+
+    #[test]
+    fn test_parse_config_rejects_file_as_root() {
+        let tmp = TempDir::new("file_root");
+        let file = tmp.path().join("file.txt");
+        fs::write(&file, "x").unwrap();
+        let input = config_string(&[&file], &[]);
+        let err = parse_config(&input, tmp.path()).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("not a directory"), "{msg}");
+        assert!(msg.contains(&file.display().to_string()), "{msg}");
+    }
+
+    #[test]
+    fn test_parse_config_rejects_missing_ignore() {
+        let tmp = TempDir::new("missing_ignore");
+        let root = tmp.path().join("code");
+        let missing = tmp.path().join("gone");
+        fs::create_dir_all(&root).unwrap();
+        let input = config_string(&[&root], &[&missing]);
+        let err = parse_config(&input, tmp.path()).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("line 2"), "{msg}");
+        assert!(msg.contains("does not exist"), "{msg}");
+        assert!(msg.contains(&missing.display().to_string()), "{msg}");
+    }
+
+    #[test]
+    fn test_validate_existing_dir() {
+        let tmp = TempDir::new("validate");
+        validate_existing_dir(tmp.path()).unwrap();
+        let err = validate_existing_dir(&tmp.path().join("missing")).unwrap_err();
+        assert!(matches!(err, GimError::Config(_)));
+    }
+
+    #[test]
+    fn test_init_config_rejects_missing_root() {
+        let tmp = TempDir::new("init");
+        let config_path = tmp.path().join("config.toml");
+        let err = init_config(&config_path, &[tmp.path().join("missing")]).unwrap_err();
+        assert!(err.to_string().contains("does not exist"), "{err}");
+        assert!(!config_path.exists());
     }
 }
 
@@ -404,6 +559,9 @@ pub fn init_config(path: &Path, roots: &[PathBuf]) -> Result<(), GimError> {
             "config already exists at {}",
             path.display()
         )));
+    }
+    for root in roots {
+        validate_existing_dir(root)?;
     }
     let config = Config {
         roots: roots.to_vec(),

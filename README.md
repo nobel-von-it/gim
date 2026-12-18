@@ -35,8 +35,10 @@ timeout_secs = 15
 jobs = 8
 ```
 
-- `roots` — directories to scan recursively for `.git` (either a directory or a worktree file).
-- `ignore` — absolute repository paths to exclude.
+- `roots` — existing directories to scan recursively for `.git` (either a directory or a worktree file).
+- `ignore` — existing absolute repository paths to exclude.
+
+Paths in `roots` and `ignore` must exist on disk; `gim init`, config parsing and `gim ignore <path>` fail with exit code `2` on missing paths. `roots` must be directories.
 - `ignore_dirs` — directory names to skip during traversal.
 - `timeout_secs` — timeout for network operations (`fetch`, `pull`).
 - `jobs` — maximum number of parallel checks.

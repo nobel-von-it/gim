@@ -87,6 +87,7 @@ fn test_first_run_hint_and_init() {
     assert!(msg.contains("config.toml"), "stderr: {msg}");
 
     let root = tmp.path().join("code");
+    fs::create_dir_all(&root).unwrap();
     let init = run(
         &["init", root.to_str().unwrap()],
         &home,

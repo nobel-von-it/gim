@@ -264,7 +264,7 @@ fn print_help() {
     println!("  gim                 Check cached repos (default)");
     println!("  gim check [options] Check cached repos");
     println!("  gim pull [options]  Safely pull clean repos (ff-only)");
-    println!("  gim init <root>...  Create config with given roots (first run)");
+    println!("  gim init <root>...  Create config with existing root directories");
     println!("  gim scan            Scan roots from config and update cache");
     println!("  gim ignore <path>   Add path to config ignore and remove from cache");
     println!();
