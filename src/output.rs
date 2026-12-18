@@ -3,6 +3,7 @@ use crate::runner::{CheckState, PullReport, PullState, RepoReport};
 use std::env;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
+use std::process::Stdio;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OutputOptions {
@@ -370,10 +371,19 @@ fn env_columns() -> Option<usize> {
 }
 
 fn stty_columns() -> Option<usize> {
-    let output = std::process::Command::new("stty")
-        .arg("size")
-        .output()
-        .ok()?;
+    // `Command::output()` closes stdin by default; `stty` needs a terminal on
+    // stdin. Prefer `/dev/tty` so this also works when gim's stdin is piped.
+    let mut command = std::process::Command::new("stty");
+    command.arg("size");
+    match std::fs::File::open("/dev/tty") {
+        Ok(tty) => {
+            command.stdin(Stdio::from(tty));
+        }
+        Err(_) => {
+            command.stdin(Stdio::inherit());
+        }
+    }
+    let output = command.output().ok()?;
     if !output.status.success() {
         return None;
     }
