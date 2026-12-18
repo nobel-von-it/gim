@@ -56,6 +56,8 @@ struct LineDraft {
 }
 
 const MIN_PATH: usize = 4;
+/// Leave one column unused so a full line never triggers terminal auto-wrap.
+const WIDTH_MARGIN: usize = 1;
 
 #[derive(Debug, Clone, Copy)]
 struct Fit {
@@ -175,6 +177,7 @@ pub fn print_pull_reports(
 }
 
 fn print_lines(lines: &[Line], out: &mut dyn Write, terminal: usize) -> io::Result<()> {
+    let terminal = usable_width(terminal);
     let mut sorted: Vec<Line> = lines.to_vec();
     sorted.sort_by(|a, b| {
         a.group
@@ -227,6 +230,7 @@ fn max_rest_width(lines: &[Line]) -> usize {
 /// name, shorten badges, truncate the path, drop the name column (aligning on
 /// paths), and only then shorten the branch.
 fn format_drafts(drafts: &[LineDraft], color: bool, terminal: usize) -> Vec<Line> {
+    let terminal = usable_width(terminal);
     let name_width = drafts
         .iter()
         .map(|d| d.name.chars().count())
@@ -354,33 +358,40 @@ fn use_color() -> bool {
     io::stdout().is_terminal()
 }
 
-/// Width used for formatting. `COLUMNS` wins; piped output is treated as wide
-/// so logs keep full paths; otherwise we query the real terminal.
-fn terminal_width() -> usize {
-    if let Some(cols) = env::var("COLUMNS")
+fn usable_width(terminal: usize) -> usize {
+    terminal.saturating_sub(WIDTH_MARGIN)
+}
+
+fn env_columns() -> Option<usize> {
+    env::var("COLUMNS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|v| *v > 0)
-    {
-        return cols;
+}
+
+fn stty_columns() -> Option<usize> {
+    let output = std::process::Command::new("stty")
+        .arg("size")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
     }
-    if !io::stdout().is_terminal() {
-        return 200;
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.split_whitespace()
+        .nth(1)
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|v| *v > 0)
+}
+
+/// Width used for formatting. For a real terminal `stty size` is authoritative
+/// (`COLUMNS` can be stale); piped output without `COLUMNS` stays wide so logs
+/// keep full paths.
+fn terminal_width() -> usize {
+    if io::stdout().is_terminal() {
+        return stty_columns().or_else(env_columns).unwrap_or(80);
     }
-    if let Ok(output) = std::process::Command::new("stty").arg("size").output()
-        && output.status.success()
-    {
-        let text = String::from_utf8_lossy(&output.stdout);
-        if let Some(cols) = text
-            .split_whitespace()
-            .nth(1)
-            .and_then(|v| v.parse::<usize>().ok())
-            && cols > 0
-        {
-            return cols;
-        }
-    }
-    80
+    env_columns().unwrap_or(200)
 }
 
 fn visible_len(text: &str) -> usize {
@@ -610,7 +621,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .all(|l| l.shown_name.len() + l.path.len() + l.rest.len() + 2 <= 56)
+                .all(|l| l.shown_name.len() + l.path.len() + l.rest.len() + 2 <= usable_width(56))
         );
         assert!(
             lines
@@ -645,14 +656,14 @@ mod tests {
         assert!(lines.iter().all(|l| l.shown_name.is_empty()));
         let path_width = lines[0].path.chars().count();
         assert!(
-            (MIN_PATH..=8).contains(&path_width),
+            (MIN_PATH..=7).contains(&path_width),
             "path width: {path_width}"
         );
         assert!(lines.iter().all(|l| l.path.chars().count() == path_width));
         assert!(
             lines
                 .iter()
-                .all(|l| l.path.chars().count() + 1 + visible_len(&l.rest) <= 20)
+                .all(|l| l.path.chars().count() + 1 + visible_len(&l.rest) <= usable_width(20))
         );
         assert_eq!(lines[0].sort_name, "really_long_name");
     }
