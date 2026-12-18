@@ -22,16 +22,45 @@ enum Group {
 #[derive(Debug, Clone)]
 struct Line {
     group: Group,
-    name: String,
+    sort_name: String,
+    shown_name: String,
     path: String,
     rest: String,
 }
+
+#[derive(Debug, Clone)]
+enum RestSource {
+    Check(CheckState, bool),
+    Pull(PullState, bool),
+}
+
+impl RestSource {
+    fn render(&self, color: bool, fit: Fit) -> String {
+        match self {
+            Self::Check(state, foreign) => {
+                with_foreign_badge(format_check_rest(state, color, fit), *foreign, color, fit)
+            }
+            Self::Pull(state, foreign) => {
+                with_foreign_badge(format_pull_rest(state, color, fit), *foreign, color, fit)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LineDraft {
+    group: Group,
+    name: String,
+    path: String,
+    source: RestSource,
+}
+
+const MIN_PATH: usize = 4;
 
 #[derive(Debug, Clone, Copy)]
 struct Fit {
     badges: usize,
     branch: usize,
-    name: bool,
 }
 
 const FULL_BADGES: usize = 2;
@@ -71,7 +100,7 @@ pub fn print_reports(
     let color = use_color();
     let home = env::var_os("HOME").map(std::path::PathBuf::from);
     let width = terminal_width();
-    let lines: Vec<Line> = reports
+    let drafts: Vec<LineDraft> = reports
         .iter()
         .filter(|r| opts.all || r.is_problem())
         .map(|r| {
@@ -82,15 +111,15 @@ pub fn print_reports(
             } else {
                 Group::Clean
             };
-            let (name, path, rest) = format_report_line(r, home.as_deref(), color, width);
-            Line {
+            LineDraft {
                 group,
-                name,
-                path,
-                rest,
+                name: display_name(&r.path),
+                path: display_path(&r.path, home.as_deref()),
+                source: RestSource::Check(r.state.clone(), r.foreign),
             }
         })
         .collect();
+    let lines = format_drafts(&drafts, color, width);
     print_lines(&lines, out, width)?;
     Ok(problem_count)
 }
@@ -121,7 +150,7 @@ pub fn print_pull_reports(
     let color = use_color();
     let home = env::var_os("HOME").map(std::path::PathBuf::from);
     let width = terminal_width();
-    let lines: Vec<Line> = reports
+    let drafts: Vec<LineDraft> = reports
         .iter()
         .filter(|r| opts.all || !r.is_up_to_date())
         .map(|r| {
@@ -132,25 +161,40 @@ pub fn print_pull_reports(
             } else {
                 Group::Clean
             };
-            let (name, path, rest) = format_pull_line(r, home.as_deref(), color, width);
-            Line {
+            LineDraft {
                 group,
-                name,
-                path,
-                rest,
+                name: display_name(&r.path),
+                path: display_path(&r.path, home.as_deref()),
+                source: RestSource::Pull(r.state.clone(), r.foreign),
             }
         })
         .collect();
+    let lines = format_drafts(&drafts, color, width);
     print_lines(&lines, out, width)?;
     Ok(problem_count)
 }
 
 fn print_lines(lines: &[Line], out: &mut dyn Write, terminal: usize) -> io::Result<()> {
     let mut sorted: Vec<Line> = lines.to_vec();
-    sorted.sort_by(|a, b| a.group.cmp(&b.group).then_with(|| a.name.cmp(&b.name)));
+    sorted.sort_by(|a, b| {
+        a.group
+            .cmp(&b.group)
+            .then_with(|| a.sort_name.cmp(&b.sort_name))
+    });
 
-    let use_names = sorted.iter().any(|l| !l.name.is_empty());
-    let align_width = alignment_width(&sorted, terminal);
+    let use_names = sorted.iter().any(|l| !l.shown_name.is_empty());
+    let name_width = sorted
+        .iter()
+        .map(|l| l.shown_name.chars().count())
+        .max()
+        .unwrap_or(0);
+    let path_width = sorted
+        .iter()
+        .map(|l| l.path.chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(terminal.saturating_sub(1 + max_rest_width(&sorted)));
+
     let mut current: Option<Group> = None;
     for line in sorted {
         if current.is_some_and(|g| g != line.group) {
@@ -158,40 +202,149 @@ fn print_lines(lines: &[Line], out: &mut dyn Write, terminal: usize) -> io::Resu
         }
         current = Some(line.group);
 
-        let name_width = if use_names && !line.name.is_empty() {
-            align_width + 1
+        if use_names {
+            writeln!(
+                out,
+                "{:<name_width$} {} {}",
+                line.shown_name, line.path, line.rest
+            )?;
         } else {
-            0
-        };
-        let fixed = name_width + 1 + line.rest.len();
-        let available = terminal.saturating_sub(fixed);
-        let path = if line.path.len() > available {
-            truncate_path(&line.path, available)
-        } else {
-            line.path
-        };
-
-        if use_names && !line.name.is_empty() {
-            writeln!(out, "{:<align_width$} {} {}", line.name, path, line.rest)?;
-        } else if use_names {
-            // Mixed fit: some lines lost the name column; keep padding so paths still align.
-            writeln!(out, "{:<align_width$}  {}", path, line.rest)?;
-        } else {
-            writeln!(out, "{:<align_width$} {}", path, line.rest)?;
+            writeln!(out, "{:<path_width$} {}", line.path, line.rest)?;
         }
     }
     Ok(())
 }
 
-/// Align on repository names, but on paths when the name column was dropped.
-fn alignment_width(lines: &[Line], terminal: usize) -> usize {
-    let use_names = lines.iter().any(|l| !l.name.is_empty());
-    let column = if use_names {
-        lines.iter().map(|l| l.name.len()).max().unwrap_or(0)
-    } else {
-        lines.iter().map(|l| l.path.len()).max().unwrap_or(0)
+fn max_rest_width(lines: &[Line]) -> usize {
+    lines
+        .iter()
+        .map(|l| visible_len(&l.rest))
+        .max()
+        .unwrap_or(0)
+}
+
+/// Choose a layout that fits every line. Preference order: keep the full repo
+/// name, shorten badges, truncate the path, drop the name column (aligning on
+/// paths), and only then shorten the branch.
+fn format_drafts(drafts: &[LineDraft], color: bool, terminal: usize) -> Vec<Line> {
+    let name_width = drafts
+        .iter()
+        .map(|d| d.name.chars().count())
+        .max()
+        .unwrap_or(0);
+
+    if let Some(lines) = layout_with_names(drafts, color, terminal, name_width) {
+        return lines;
+    }
+    layout_without_names(drafts, color, terminal)
+}
+
+fn layout_with_names(
+    drafts: &[LineDraft],
+    color: bool,
+    terminal: usize,
+    name_width: usize,
+) -> Option<Vec<Line>> {
+    let mut lines = Vec::with_capacity(drafts.len());
+    for draft in drafts {
+        let mut chosen = None;
+        // First try to keep the whole path, shortening only the badges.
+        for fit in [
+            Fit {
+                badges: FULL_BADGES,
+                branch: 2,
+            },
+            Fit {
+                badges: SHORT_BADGES,
+                branch: 2,
+            },
+        ] {
+            let rest = draft.source.render(color, fit);
+            let fixed = name_width + 2 + visible_len(&rest);
+            if fixed + draft.path.chars().count() <= terminal {
+                chosen = Some((fit, draft.path.clone(), rest));
+                break;
+            }
+        }
+
+        // Badges were not enough: keep the name and truncate the path.
+        let (_fit, path, rest) = match chosen {
+            Some(value) => value,
+            None => {
+                let fit = Fit {
+                    badges: SHORT_BADGES,
+                    branch: 2,
+                };
+                let rest = draft.source.render(color, fit);
+                let room = terminal.saturating_sub(name_width + 2 + visible_len(&rest));
+                if room < MIN_PATH {
+                    return None;
+                }
+                (fit, truncate_path(&draft.path, room), rest)
+            }
+        };
+        lines.push(Line {
+            group: draft.group,
+            sort_name: draft.name.clone(),
+            shown_name: draft.name.clone(),
+            path,
+            rest,
+        });
+    }
+    Some(lines)
+}
+
+fn layout_without_names(drafts: &[LineDraft], color: bool, terminal: usize) -> Vec<Line> {
+    // Dropping the name column is global: every line is aligned on paths.
+    for branch in [2usize, 1, 0] {
+        let fit = Fit {
+            badges: SHORT_BADGES,
+            branch,
+        };
+        let rests: Vec<String> = drafts.iter().map(|d| d.source.render(color, fit)).collect();
+        let max_rest = rests.iter().map(|r| visible_len(r)).max().unwrap_or(0);
+        let room = terminal.saturating_sub(1 + max_rest);
+        if room < MIN_PATH {
+            continue;
+        }
+        let path_width = drafts
+            .iter()
+            .map(|d| d.path.chars().count())
+            .max()
+            .unwrap_or(0)
+            .min(room);
+        return drafts
+            .iter()
+            .zip(rests)
+            .map(|(draft, rest)| Line {
+                group: draft.group,
+                sort_name: draft.name.clone(),
+                shown_name: String::new(),
+                path: truncate_path(&draft.path, path_width),
+                rest,
+            })
+            .collect();
+    }
+
+    // Extremely narrow terminal: keep at least a single path character.
+    let fit = Fit {
+        badges: SHORT_BADGES,
+        branch: 0,
     };
-    column.min(terminal.saturating_sub(35))
+    let rests: Vec<String> = drafts.iter().map(|d| d.source.render(color, fit)).collect();
+    let max_rest = rests.iter().map(|r| visible_len(r)).max().unwrap_or(0);
+    let room = terminal.saturating_sub(1 + max_rest).max(1);
+    drafts
+        .iter()
+        .zip(rests)
+        .map(|(draft, rest)| Line {
+            group: draft.group,
+            sort_name: draft.name.clone(),
+            shown_name: String::new(),
+            path: truncate_path(&draft.path, room),
+            rest,
+        })
+        .collect()
 }
 
 fn use_color() -> bool {
@@ -201,7 +354,8 @@ fn use_color() -> bool {
     io::stdout().is_terminal()
 }
 
-/// Width of the terminal used for formatting. Falls back to `COLUMNS`, then 80.
+/// Width used for formatting. `COLUMNS` wins; piped output is treated as wide
+/// so logs keep full paths; otherwise we query the real terminal.
 fn terminal_width() -> usize {
     if let Some(cols) = env::var("COLUMNS")
         .ok()
@@ -209,6 +363,9 @@ fn terminal_width() -> usize {
         .filter(|v| *v > 0)
     {
         return cols;
+    }
+    if !io::stdout().is_terminal() {
+        return 200;
     }
     if let Ok(output) = std::process::Command::new("stty").arg("size").output()
         && output.status.success()
@@ -226,210 +383,24 @@ fn terminal_width() -> usize {
     80
 }
 
-/// Returns the repository name and the rest of the status line separately,
-/// so the name can be padded to a common width.
-fn format_report_line(
-    report: &RepoReport,
-    home: Option<&Path>,
-    color: bool,
-    terminal: usize,
-) -> (String, String, String) {
-    let name = display_name(&report.path);
-    let path = display_path(&report.path, home);
-    let flags = BadgeFlags::from_check(report);
-    let (fit, path) = choose_fit(&name, &path, &flags, terminal);
-    let rest = format_check_rest(&report.state, color, fit);
-    let rest = with_foreign_badge(rest, report.foreign, color, fit);
-    if fit.name {
-        (name, path, rest)
-    } else {
-        (String::new(), path, rest)
-    }
-}
-
-fn format_pull_line(
-    report: &PullReport,
-    home: Option<&Path>,
-    color: bool,
-    terminal: usize,
-) -> (String, String, String) {
-    let name = display_name(&report.path);
-    let path = display_path(&report.path, home);
-    let flags = BadgeFlags::from_pull(report);
-    let (fit, path) = choose_fit(&name, &path, &flags, terminal);
-    let rest = format_pull_rest(&report.state, color, fit);
-    let rest = with_foreign_badge(rest, report.foreign, color, fit);
-    if fit.name {
-        (name, path, rest)
-    } else {
-        (String::new(), path, rest)
-    }
-}
-
-#[derive(Debug, Clone)]
-struct BadgeFlags {
-    foreign: bool,
-    branch: Option<String>,
-    detached: bool,
-    no_upstream: bool,
-    ahead: usize,
-    behind: usize,
-    dirty: bool,
-    stash: bool,
-    check: bool,
-}
-
-impl BadgeFlags {
-    fn from_check(report: &RepoReport) -> Self {
-        match &report.state {
-            CheckState::Status(s) => Self {
-                foreign: report.foreign,
-                branch: Some(branch_text(s).to_string()),
-                detached: s.branch == Branch::Detached,
-                no_upstream: !s.has_upstream,
-                ahead: s.ahead,
-                behind: s.behind,
-                dirty: s.is_dirty(),
-                stash: s.stash_count > 0,
-                check: true,
-            },
-            _ => Self {
-                foreign: report.foreign,
-                branch: None,
-                detached: false,
-                no_upstream: false,
-                ahead: 0,
-                behind: 0,
-                dirty: false,
-                stash: false,
-                check: true,
-            },
-        }
-    }
-
-    fn from_pull(report: &PullReport) -> Self {
-        Self {
-            foreign: report.foreign,
-            branch: None,
-            detached: false,
-            no_upstream: false,
-            ahead: 0,
-            behind: 0,
-            dirty: false,
-            stash: false,
-            check: false,
-        }
-    }
-}
-
-fn choose_fit(name: &str, path: &str, flags: &BadgeFlags, terminal: usize) -> (Fit, String) {
-    // Preference order: full names/badges first, then abbreviated badges,
-    // then no name column, and finally a one-letter branch.
-    let mut fits: Vec<Fit> = Vec::new();
-    for badges in [FULL_BADGES, SHORT_BADGES] {
-        for branch in [2usize, 1, 0] {
-            for name_on in [true, false] {
-                fits.push(Fit {
-                    badges,
-                    branch,
-                    name: name_on,
-                });
+fn visible_len(text: &str) -> usize {
+    let mut len = 0;
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            // Skip the whole CSI sequence: ESC [ ... final byte
+            if chars.next() == Some('[') {
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() || c == 'm' {
+                        break;
+                    }
+                }
             }
-        }
-    }
-
-    for f in fits {
-        let rest_len = measure_rest_len(flags, f);
-        let name_part = if f.name { name.len() + 1 } else { 0 };
-        if name_part + path.len() + 1 + rest_len <= terminal {
-            return (f, path.to_string());
-        }
-        let room = terminal.saturating_sub(name_part + 1 + rest_len);
-        if room >= 4 {
-            return (f, truncate_path(path, room));
-        }
-    }
-
-    let fallback = Fit {
-        badges: SHORT_BADGES,
-        branch: 0,
-        name: false,
-    };
-    let rest_len = measure_rest_len(flags, fallback);
-    let room = terminal.saturating_sub(1 + rest_len);
-    (fallback, truncate_path(path, room.max(1)))
-}
-
-fn measure_rest_len(flags: &BadgeFlags, fit: Fit) -> usize {
-    let mut len = 0usize;
-    if flags.check {
-        if let Some(b) = &flags.branch {
-            match fit.branch {
-                2 => len += b.len() + 3, // (branch) + space
-                1 => len += 4,           // (m) + space
-                _ => {}
-            }
-        }
-        len += measure_check_badges(flags, fit);
-    } else {
-        len += measure_pull_badges(flags, fit);
-    }
-    if flags.foreign {
-        if len > 0 {
+        } else {
             len += 1;
         }
-        len += if fit.badges == FULL_BADGES { 9 } else { 3 }; // [foreign] or [f]
     }
     len
-}
-
-fn measure_check_badges(flags: &BadgeFlags, fit: Fit) -> usize {
-    let mut parts: usize = 0;
-    let mut len: usize = 0;
-    let full = |f: &str, s: &str| {
-        if fit.badges == FULL_BADGES {
-            f.len()
-        } else {
-            s.len()
-        }
-    };
-    let add = |n: usize, parts: &mut usize, len: &mut usize| {
-        if *parts > 0 {
-            *len += 1;
-        }
-        *len += n;
-        *parts += 1;
-    };
-    if flags.detached {
-        add(full("detached", "d") + 2, &mut parts, &mut len);
-    }
-    if flags.no_upstream {
-        add(full("no-upstream", "no-u") + 2, &mut parts, &mut len);
-    }
-    if flags.ahead > 0 {
-        add(2 + digits(flags.ahead) + 1, &mut parts, &mut len);
-    }
-    if flags.behind > 0 {
-        add(2 + digits(flags.behind) + 1, &mut parts, &mut len);
-    }
-    if flags.dirty {
-        add(full("dirty", "d") + 2, &mut parts, &mut len);
-    }
-    if flags.stash {
-        add(full("stash", "s") + 3, &mut parts, &mut len);
-    }
-    if parts == 0 {
-        add(full("clean", "c") + 2, &mut parts, &mut len);
-    }
-    len
-}
-
-fn measure_pull_badges(_flags: &BadgeFlags, fit: Fit) -> usize {
-    if fit.badges == FULL_BADGES { 12 } else { 3 }
-}
-
-fn digits(n: usize) -> usize {
-    n.to_string().len()
 }
 
 fn branch_text(status: &crate::git::RepoStatus) -> &str {
@@ -440,14 +411,17 @@ fn branch_text(status: &crate::git::RepoStatus) -> &str {
 }
 
 fn truncate_path(path: &str, max: usize) -> String {
-    if path.len() <= max {
+    let count = path.chars().count();
+    if count <= max {
         return path.to_string();
     }
-    if max <= 4 {
-        return "...".to_string();
+    if max <= 3 {
+        return ".".repeat(max);
     }
+    // Keep the tail: the repository name is more useful than the parent directories.
     let keep = max - 3;
-    format!("{}...", &path[..keep])
+    let tail: String = path.chars().skip(count - keep).collect();
+    format!("...{tail}")
 }
 
 fn format_check_rest(state: &CheckState, color: bool, fit: Fit) -> String {
@@ -607,33 +581,95 @@ mod tests {
         }
     }
 
+    fn draft(report: &RepoReport) -> LineDraft {
+        let group = if report.foreign {
+            Group::Foreign
+        } else if report.is_problem() {
+            Group::Dirty
+        } else {
+            Group::Clean
+        };
+        LineDraft {
+            group,
+            name: display_name(&report.path),
+            path: display_path(&report.path, Some(Path::new("/home/nimirus"))),
+            source: RestSource::Check(report.state.clone(), report.foreign),
+        }
+    }
+
     #[test]
-    fn test_narrow_width_abbreviates_badges_and_truncates_path() {
+    fn test_width_56_shortens_only_badges() {
         let reports = vec![
-            report(
-                "/home/nimirus/Git/really_long_repo_name",
-                false,
-                true,
-                false,
-            ),
+            report("/home/nimirus/Git/really_long_name", false, true, false),
             report("/home/nimirus/Git/other", true, false, false),
         ];
-        let mut buf = Vec::new();
-        print_reports(&reports, OutputOptions::default(), &mut buf).unwrap();
-        let text = String::from_utf8(buf).unwrap();
-        assert!(text.lines().all(|l| l.len() <= 80), "output: {text:?}");
-        let (f, path) = choose_fit(
-            &"really_long_repo_name".to_string(),
-            &"~/Git/really_long_repo_name".to_string(),
-            &BadgeFlags::from_check(&reports[0]),
-            40,
-        );
-        assert!(path.contains("..."), "path: {path}");
-        let rest = format_check_rest(&reports[0].state, false, f);
+        let drafts: Vec<LineDraft> = reports.iter().map(draft).collect();
+        let lines = format_drafts(&drafts, false, 56);
+        assert!(lines.iter().all(|l| !l.shown_name.is_empty()));
+        assert!(lines.iter().all(|l| !l.path.contains("...")));
         assert!(
-            rest.contains("no-upstream") || rest.contains("no-u"),
-            "rest: {rest}"
+            lines
+                .iter()
+                .all(|l| l.shown_name.len() + l.path.len() + l.rest.len() + 2 <= 56)
         );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.rest.contains("no-u") || l.rest.contains('d'))
+        );
+    }
+
+    #[test]
+    fn test_width_40_truncates_path_but_keeps_name() {
+        let reports = vec![report(
+            "/home/nimirus/Git/really_long_name",
+            false,
+            true,
+            false,
+        )];
+        let drafts: Vec<LineDraft> = reports.iter().map(draft).collect();
+        let lines = format_drafts(&drafts, false, 40);
+        assert_eq!(lines[0].shown_name, "really_long_name");
+        assert!(lines[0].path.contains("..."), "path: {}", lines[0].path);
+        assert!(lines[0].shown_name.len() + lines[0].path.len() + lines[0].rest.len() + 2 <= 40);
+    }
+
+    #[test]
+    fn test_very_narrow_width_drops_names_and_aligns_on_paths() {
+        let reports = vec![
+            report("/home/nimirus/Git/really_long_name", false, true, false),
+            report("/home/nimirus/Git/short", true, false, false),
+        ];
+        let drafts: Vec<LineDraft> = reports.iter().map(draft).collect();
+        let lines = format_drafts(&drafts, false, 20);
+        assert!(lines.iter().all(|l| l.shown_name.is_empty()));
+        let path_width = lines[0].path.chars().count();
+        assert!(
+            (MIN_PATH..=8).contains(&path_width),
+            "path width: {path_width}"
+        );
+        assert!(lines.iter().all(|l| l.path.chars().count() == path_width));
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.path.chars().count() + 1 + visible_len(&l.rest) <= 20)
+        );
+        assert_eq!(lines[0].sort_name, "really_long_name");
+    }
+
+    #[test]
+    fn test_long_foreign_name_keeps_name_and_truncates_path() {
+        let report = report(
+            "/home/nimirus/Git/zapret-discord-youtube-rust",
+            false,
+            false,
+            true,
+        );
+        let drafts = vec![draft(&report)];
+        let lines = format_drafts(&drafts, false, 56);
+        assert_eq!(lines[0].shown_name, "zapret-discord-youtube-rust");
+        assert!(lines[0].path.contains("..."), "path: {}", lines[0].path);
+        assert!(lines[0].shown_name.len() + lines[0].path.len() + lines[0].rest.len() + 2 <= 56);
     }
 
     #[test]
