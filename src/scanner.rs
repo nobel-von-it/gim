@@ -17,7 +17,35 @@ pub fn scan_roots(config: &Config) -> Result<Vec<PathBuf>, GimError> {
         }
         scan_dir(root, config, &mut found)?;
     }
+    // Explicit repos are registered in config and are not subject to `ignore`
+    // or `ignore_dirs`; duplicates with scanned repos are removed by the set.
+    for repo in &config.repos {
+        if !repo.exists() {
+            eprintln!(
+                "gim: warning: configured repo does not exist, skipping: {}",
+                repo.display()
+            );
+            continue;
+        }
+        if !is_git_repo(repo) {
+            eprintln!(
+                "gim: warning: configured path is not a git repository, skipping: {}",
+                repo.display()
+            );
+            continue;
+        }
+        found.insert(repo.clone());
+    }
     Ok(found.into_iter().collect())
+}
+
+/// True when the path contains a `.git` directory (normal repo)
+/// or a `.git` file (worktree/submodule).
+pub fn is_git_repo(path: &Path) -> bool {
+    matches!(
+        fs::symlink_metadata(path.join(".git")),
+        Ok(meta) if meta.is_dir() || meta.is_file()
+    )
 }
 
 fn scan_dir(dir: &Path, config: &Config, found: &mut BTreeSet<PathBuf>) -> Result<(), GimError> {
@@ -199,6 +227,7 @@ mod tests {
     fn cfg_for_root(root: &Path) -> Config {
         Config {
             roots: vec![root.to_path_buf()],
+            repos: Vec::new(),
             ignore: Vec::new(),
             ignore_dirs: crate::config::default_ignore_dirs(),
             timeout_secs: 15,
@@ -229,6 +258,23 @@ mod tests {
     }
 
     #[test]
+    fn test_scanner_includes_explicit_repos() {
+        let tmp = TempDir::new("explicit");
+        let root = tmp.path().join("root");
+        let explicit = tmp.path().join("explicit_repo");
+        let plain = tmp.path().join("plain_dir");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(explicit.join(".git")).unwrap();
+        fs::create_dir_all(&plain).unwrap();
+
+        let mut cfg = cfg_for_root(&root);
+        cfg.repos.push(explicit.clone());
+        cfg.repos.push(plain.clone());
+        let repos = scan_roots(&cfg).unwrap();
+        assert_eq!(repos, vec![explicit]);
+    }
+
+    #[test]
     fn test_scanner_cache_write_and_read() {
         let tmp = TempDir::new("cache");
         let cache = tmp.path().join("repos");
@@ -251,6 +297,7 @@ mod tests {
     fn test_scanner_missing_root_does_not_panic() {
         let cfg = Config {
             roots: vec![PathBuf::from("/tmp/definitely_missing_gim_dir")],
+            repos: Vec::new(),
             ignore: Vec::new(),
             ignore_dirs: crate::config::default_ignore_dirs(),
             timeout_secs: 15,

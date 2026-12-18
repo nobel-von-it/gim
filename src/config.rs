@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub roots: Vec<PathBuf>,
+    pub repos: Vec<PathBuf>,
     pub ignore: Vec<PathBuf>,
     pub ignore_dirs: Vec<String>,
     pub timeout_secs: u64,
@@ -16,6 +17,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             roots: Vec::new(),
+            repos: Vec::new(),
             ignore: Vec::new(),
             ignore_dirs: default_ignore_dirs(),
             timeout_secs: 15,
@@ -79,6 +81,7 @@ pub fn save_config(path: &Path, config: &Config) -> Result<(), GimError> {
     }
     let mut out = String::new();
     out.push_str(&format!("roots = {}\n", toml_array_paths(&config.roots)));
+    out.push_str(&format!("repos = {}\n", toml_array_paths(&config.repos)));
     out.push_str(&format!("ignore = {}\n", toml_array_paths(&config.ignore)));
     out.push_str(&format!(
         "ignore_dirs = {}\n",
@@ -126,6 +129,7 @@ fn toml_string(s: &str) -> String {
 pub fn parse_config(content: &str, home: &Path) -> Result<Config, GimError> {
     let mut config = Config::default();
     let mut seen_roots = false;
+    let mut seen_repos = false;
     let mut seen_ignore = false;
     let mut seen_ignore_dirs = false;
     let mut seen_timeout = false;
@@ -151,6 +155,16 @@ pub fn parse_config(content: &str, home: &Path) -> Result<Config, GimError> {
                 }
                 config.roots = roots;
                 seen_roots = true;
+            }
+            "repos" => {
+                let mut repos = Vec::new();
+                for s in parse_string_array(value, line_no + 1)? {
+                    let path = expand_tilde(&s, home);
+                    validate_existing_dir(&path).map_err(|e| add_line_context(e, line_no + 1))?;
+                    repos.push(path);
+                }
+                config.repos = repos;
+                seen_repos = true;
             }
             "ignore" => {
                 let mut ignore = Vec::new();
@@ -196,6 +210,7 @@ pub fn parse_config(content: &str, home: &Path) -> Result<Config, GimError> {
     // defaults already applied; flags exist to keep structure explicit
     let _ = (
         seen_roots,
+        seen_repos,
         seen_ignore,
         seen_ignore_dirs,
         seen_timeout,
@@ -533,6 +548,59 @@ mod tests {
         assert!(msg.contains("line 2"), "{msg}");
         assert!(msg.contains("does not exist"), "{msg}");
         assert!(msg.contains(&missing.display().to_string()), "{msg}");
+    }
+
+    #[test]
+    fn test_parse_config_repos() {
+        let tmp = TempDir::new("repos");
+        let root = tmp.path().join("root");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        let input = format!(
+            "roots = [\"{}\"]\nrepos = [\"{}\"]\n",
+            root.display(),
+            repo.display()
+        );
+        let cfg = parse_config(&input, tmp.path()).unwrap();
+        assert_eq!(cfg.repos, vec![repo]);
+    }
+
+    #[test]
+    fn test_parse_config_rejects_missing_repo() {
+        let tmp = TempDir::new("missing_repo");
+        let root = tmp.path().join("root");
+        let missing = tmp.path().join("gone-repo");
+        fs::create_dir_all(&root).unwrap();
+        let input = format!(
+            "roots = [\"{}\"]\nrepos = [\"{}\"]\n",
+            root.display(),
+            missing.display()
+        );
+        let err = parse_config(&input, tmp.path()).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("line 2"), "{msg}");
+        assert!(msg.contains("does not exist"), "{msg}");
+    }
+
+    #[test]
+    fn test_save_config_includes_repos() {
+        let tmp = TempDir::new("save");
+        let root = tmp.path().join("root");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        let cfg = Config {
+            roots: vec![root],
+            repos: vec![repo.clone()],
+            ..Config::default()
+        };
+        let path = tmp.path().join("config.toml");
+        save_config(&path, &cfg).unwrap();
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(content.contains(&format!("repos = [\"{}\"]", repo.display())));
+        let parsed = parse_config(&content, tmp.path()).unwrap();
+        assert_eq!(parsed.repos, vec![repo]);
     }
 
     #[test]

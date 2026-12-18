@@ -14,6 +14,7 @@ Create a config with your root directories, scan them, and check the cached repo
 
 ```sh
 gim init ~/code ~/work
+gim add ~/code/special-project   # register one repo explicitly
 gim scan
 gim
 ```
@@ -29,6 +30,7 @@ Example `config.toml`:
 
 ```toml
 roots = ["~/code", "/srv/work"]
+repos = ["~/code/special-project"]
 ignore = ["/srv/work/old-legacy"]
 ignore_dirs = [".cache", "node_modules", "target", ".local"]
 timeout_secs = 15
@@ -36,14 +38,15 @@ jobs = 8
 ```
 
 - `roots` — existing directories to scan recursively for `.git` (either a directory or a worktree file).
+- `repos` — existing repositories registered explicitly (merged with scanned ones by `gim scan`).
 - `ignore` — existing absolute repository paths to exclude.
-
-Paths in `roots` and `ignore` must exist on disk; `gim init`, config parsing and `gim ignore <path>` fail with exit code `2` on missing paths. `roots` must be directories.
 - `ignore_dirs` — directory names to skip during traversal.
 - `timeout_secs` — timeout for network operations (`fetch`, `pull`).
 - `jobs` — maximum number of parallel checks.
 
-`gim ignore <path>` adds a path to `ignore` and removes it from the cache.
+Paths in `roots`, `repos` and `ignore` must exist on disk; `gim init`, config parsing and `gim ignore <path>` fail with exit code `2` on missing paths. `roots` and `repos` must be directories.
+
+`gim add <path>` checks that the path is a git repository, adds it to `repos` in the config and to the cache. `gim ignore <path>` adds a path to `ignore` and removes it from the cache.
 
 ## Commands and flags
 
@@ -62,6 +65,7 @@ gim pull                Safe pull (clean repos only, ff-only)
       --paths           Print only absolute paths of problem repositories
 gim scan                Rescan roots and update the cache
 gim init <root>...      Create a config with the given roots
+gim add <path>          Add an existing git repo to config and cache
 gim ignore <path>       Exclude a path from checks
 gim --help              Show help
 gim --version           Print version

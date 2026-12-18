@@ -66,6 +66,16 @@ fn run() -> Result<ExitCode, GimError> {
             cmd_ignore(PathBuf::from(path))?;
             Ok(ExitCode::from(0))
         }
+        "add" => {
+            let path = args
+                .next()
+                .ok_or_else(|| GimError::Args("usage: gim add <path>".to_string()))?;
+            if args.next().is_some() {
+                return Err(GimError::Args("usage: gim add <path>".to_string()));
+            }
+            cmd_add(PathBuf::from(path))?;
+            Ok(ExitCode::from(0))
+        }
         "init" => {
             let roots: Vec<PathBuf> = args.map(PathBuf::from).collect();
             if roots.is_empty() {
@@ -137,10 +147,18 @@ fn cmd_ignore(path: PathBuf) -> Result<(), GimError> {
     let config_path = config::default_config_path()?;
     let mut config = config::load_config(&config_path)?;
     let normalized = config::normalize_input_path(&path)?;
+    let mut changed = false;
     if !config.ignore.iter().any(|p| p == &normalized) {
         config.ignore.push(normalized.clone());
         config.ignore.sort();
         config.ignore.dedup();
+        changed = true;
+    }
+    if config.repos.iter().any(|p| p == &normalized) {
+        config.repos.retain(|p| p != &normalized);
+        changed = true;
+    }
+    if changed {
         config::save_config(&config_path, &config)?;
     }
 
@@ -151,6 +169,41 @@ fn cmd_ignore(path: PathBuf) -> Result<(), GimError> {
         scanner::write_cache(&cache_path, &cached)?;
     }
     println!("ignored {}", normalized.display());
+    Ok(())
+}
+
+fn cmd_add(path: PathBuf) -> Result<(), GimError> {
+    let config_path = config::default_config_path()?;
+    let mut config = config::load_config(&config_path)?;
+    let repo = config::normalize_input_path(&path)?;
+    if !scanner::is_git_repo(&repo) {
+        return Err(GimError::Config(format!(
+            "not a git repository: {}",
+            repo.display()
+        )));
+    }
+
+    if !config.repos.iter().any(|p| p == &repo) {
+        config.repos.push(repo.clone());
+        config.repos.sort();
+        config.repos.dedup();
+        config::save_config(&config_path, &config)?;
+    }
+
+    let cache_path = config::default_cache_path()?;
+    let mut cached = if cache_path.exists() {
+        scanner::read_cache(&cache_path)?
+    } else {
+        Vec::new()
+    };
+    if !cached.iter().any(|p| p == &repo) {
+        cached.push(repo.clone());
+        cached.sort();
+        cached.dedup();
+        scanner::write_cache(&cache_path, &cached)?;
+    }
+
+    println!("added {}", repo.display());
     Ok(())
 }
 
@@ -266,6 +319,7 @@ fn print_help() {
     println!("  gim pull [options]  Safely pull clean repos (ff-only)");
     println!("  gim init <root>...  Create config with existing root directories");
     println!("  gim scan            Scan roots from config and update cache");
+    println!("  gim add <path>      Add an existing git repo to config and cache");
     println!("  gim ignore <path>   Add path to config ignore and remove from cache");
     println!();
     println!("Check options:");
