@@ -76,6 +76,11 @@ fn run() -> Result<ExitCode, GimError> {
             cmd_add(PathBuf::from(path))?;
             Ok(ExitCode::from(0))
         }
+        "users" => {
+            let rest: Vec<String> = args.collect();
+            cmd_users(&rest)?;
+            Ok(ExitCode::from(0))
+        }
         "init" => {
             let roots: Vec<PathBuf> = args.map(PathBuf::from).collect();
             if roots.is_empty() {
@@ -117,7 +122,9 @@ fn cmd_init(roots: &[PathBuf]) -> Result<ExitCode, GimError> {
         .map(|root| config::normalize_input_path(root))
         .collect::<Result<_, _>>()?;
     let config_path = config::default_config_path()?;
-    config::init_config(&config_path, &normalized)?;
+    let home = config::home_dir()?;
+    let user_names = git::global_user_name(&home);
+    config::init_config(&config_path, &normalized, &user_names)?;
     println!("created {}", config_path.display());
     println!(
         "roots: {}",
@@ -206,6 +213,67 @@ fn cmd_add(path: PathBuf) -> Result<(), GimError> {
     Ok(())
 }
 
+fn cmd_users(args: &[String]) -> Result<(), GimError> {
+    let config_path = config::default_config_path()?;
+    let mut config = config::load_config(&config_path)?;
+
+    if args.is_empty() || args[0] == "list" {
+        if args.len() > 1 {
+            return Err(GimError::Args("usage: gim users [list]".to_string()));
+        }
+        print_user_names(&config.user_names);
+        return Ok(());
+    }
+
+    let action = args[0].as_str();
+    if action != "add" && action != "remove" {
+        return Err(GimError::Args(
+            "usage: gim users add|remove <name> [name...]".to_string(),
+        ));
+    }
+    if args.len() < 2 {
+        return Err(GimError::Args(
+            "usage: gim users add|remove <name> [name...]".to_string(),
+        ));
+    }
+
+    let mut changed = false;
+    for raw in &args[1..] {
+        let name = raw.trim();
+        if name.is_empty() {
+            return Err(GimError::Args("user name must not be empty".to_string()));
+        }
+        if action == "add" {
+            if !config
+                .user_names
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(name))
+            {
+                config.user_names.push(name.to_string());
+                changed = true;
+            }
+        } else {
+            let before = config.user_names.len();
+            config.user_names.retain(|n| !n.eq_ignore_ascii_case(name));
+            changed |= config.user_names.len() != before;
+        }
+    }
+    config.user_names.sort();
+    if changed {
+        config::save_config(&config_path, &config)?;
+    }
+    print_user_names(&config.user_names);
+    Ok(())
+}
+
+fn print_user_names(names: &[String]) {
+    if names.is_empty() {
+        println!("(none)");
+    } else {
+        println!("{}", names.join(", "));
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct CheckOptions {
     output: output::OutputOptions,
@@ -227,6 +295,8 @@ fn cmd_check(args: Vec<String>) -> Result<ExitCode, GimError> {
         config.jobs,
         opts.fetch,
         Duration::from_secs(config.timeout_secs),
+        &config.user_names,
+        opts.output.all,
     );
     let mut stdout = std::io::stdout();
     let problem_count = output::print_reports(&reports, opts.output, &mut stdout)
@@ -248,7 +318,7 @@ fn cmd_pull(args: Vec<String>) -> Result<ExitCode, GimError> {
     let config = config::load_config(&config_path)?;
     let cache_path = config::default_cache_path()?;
     let repos = scanner::read_cache(&cache_path)?;
-    let reports = runner::run_pull(&repos, &config);
+    let reports = runner::run_pull(&repos, &config, opts.all);
     let mut stdout = std::io::stdout();
     let problem_count = output::print_pull_reports(&reports, opts, &mut stdout)
         .map_err(|e| GimError::Io(format!("failed to write output: {e}")))?;
@@ -319,18 +389,20 @@ fn print_help() {
     println!("  gim init <root>...  Create config with existing root directories");
     println!("  gim scan            Scan roots from config and update cache");
     println!("  gim add <path>      Add an existing git repo to config and cache");
+    println!("  gim users [list]    Show owner names used by the default filter");
+    println!("  gim users add|remove <name>...  Edit owner names");
     println!("  gim ignore <path>   Add path to config ignore and remove from cache");
     println!("  gim help            Show help");
     println!();
     println!("Check options:");
-    println!("  -a, --all           Show clean repos too");
+    println!("  -a, --all           Show clean and foreign repos too");
     println!("  -f, --fetch         Fetch remotes before status (network)");
     println!("  -q, --quiet         No output, exit code only (0=clean, 1=problems)");
     println!("      --short         Print only problem count");
     println!("      --paths         Print only absolute paths of problem repos");
     println!();
     println!("Pull options:");
-    println!("  -a, --all           Show up-to-date repos too");
+    println!("  -a, --all           Include up-to-date and foreign repos");
     println!("  -q, --quiet         No output, exit code only");
     println!("      --short         Print only problem count");
     println!("      --paths         Print only absolute paths of problem repos");

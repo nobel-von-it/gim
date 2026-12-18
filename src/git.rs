@@ -87,6 +87,86 @@ pub fn run_git_with_timeout(
     })
 }
 
+/// Reads `user.name` from the global git config of the given home.
+/// Used as the default owner filter; returns an empty list when unset.
+pub fn global_user_name(home: &Path) -> Vec<String> {
+    let mut cmd = Command::new("git");
+    cmd.args(["config", "--global", "--get", "user.name"])
+        .env("HOME", home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    match cmd.output() {
+        Ok(out) if out.status.success() => {
+            let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if name.is_empty() {
+                Vec::new()
+            } else {
+                vec![name]
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// All configured remote URLs of a repository (ssh, https, local paths).
+pub fn remote_urls(repo: &Path) -> Result<Vec<String>, GimError> {
+    let output = run_git(repo, &["config", "--get-regexp", "^remote\\..*\\.url$"])?;
+    if !output.status.success() {
+        return Ok(Vec::new());
+    }
+    let mut urls = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if let Some((_, url)) = line.split_once(' ') {
+            let url = url.trim();
+            if !url.is_empty() {
+                urls.push(url.to_string());
+            }
+        }
+    }
+    Ok(urls)
+}
+
+/// Extracts the owner (first path segment after the host) from a git URL.
+///
+/// Supports `git@host:owner/repo`, `ssh://git@host/owner/repo`,
+/// `https://host/owner/repo` and similar forms. Local paths have no owner.
+pub fn remote_owner(url: &str) -> Option<&str> {
+    if let Some(pos) = url.find("://") {
+        let mut parts = url[pos + 3..].split('/').filter(|p| !p.is_empty());
+        let _host = parts.next()?;
+        parts.next()
+    } else if let Some(pos) = url.rfind(':') {
+        url[pos + 1..].split('/').find(|p| !p.is_empty())
+    } else {
+        None
+    }
+}
+
+/// A repo is considered "ours" when it has no remotes (local-only) or
+/// when any remote belongs to one of the configured user names.
+/// With no names configured nothing is filtered out.
+pub fn is_own_repo(repo: &Path, user_names: &[String]) -> bool {
+    if user_names.is_empty() {
+        return true;
+    }
+    let urls = match remote_urls(repo) {
+        Ok(urls) => urls,
+        Err(_) => return true,
+    };
+    if urls.is_empty() {
+        return true;
+    }
+    urls.iter().any(|url| {
+        remote_owner(url).is_some_and(|owner| {
+            user_names
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(owner))
+        })
+    })
+}
+
 fn run_process_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Output, GimError> {
     let mut child = cmd
         .stdout(Stdio::piped())
@@ -397,6 +477,7 @@ fn count_stashes(output: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn test_command_timeout() {
@@ -496,5 +577,87 @@ u UU N... 100644 100644 100644 100644 aaa bbb ccc conflicted.txt
         let status = parse_porcelain_v2(input).unwrap();
         assert_eq!(status.conflicts, 1);
         assert!(!status.is_clean());
+    }
+
+    #[test]
+    fn test_remote_owner() {
+        assert_eq!(
+            remote_owner("git@github.com:nobel-von-it/gim.git"),
+            Some("nobel-von-it")
+        );
+        assert_eq!(
+            remote_owner("ssh://git@codeberg.org/nimirus/inquirers.git"),
+            Some("nimirus")
+        );
+        assert_eq!(
+            remote_owner("https://github.com/neovim/neovim.git"),
+            Some("neovim")
+        );
+        assert_eq!(
+            remote_owner("git@github.com:group/sub/repo.git"),
+            Some("group")
+        );
+        assert_eq!(remote_owner("/home/me/local/repo"), None);
+    }
+
+    struct TempRepo(PathBuf);
+    impl TempRepo {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::time::{SystemTime, UNIX_EPOCH};
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("gim_owner_test_{}_{nanos}_{n}", std::process::id()));
+            assert!(
+                Command::new("git")
+                    .args(["init", "-b", "main"])
+                    .arg(&path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            Self(path)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+        fn add_remote(&self, name: &str, url: &str) {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&self.0)
+                    .args(["remote", "add", name, url])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+    }
+    impl Drop for TempRepo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn test_is_own_repo() {
+        let repo = TempRepo::new();
+        let names = vec!["nobel-von-it".to_string(), "nimirus".to_string()];
+
+        // Local-only repos cannot belong to someone else.
+        assert!(is_own_repo(repo.path(), &names));
+        assert!(is_own_repo(repo.path(), &[]));
+
+        repo.add_remote("origin", "https://github.com/neovim/neovim.git");
+        assert!(!is_own_repo(repo.path(), &names));
+        assert!(is_own_repo(repo.path(), &[]));
+
+        repo.add_remote("mine", "ssh://git@codeberg.org/nimirus/inquirers.git");
+        assert!(is_own_repo(repo.path(), &names));
     }
 }

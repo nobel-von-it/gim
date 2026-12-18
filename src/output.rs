@@ -42,7 +42,11 @@ pub fn print_reports(
         if !opts.all && !r.is_problem() {
             continue;
         }
-        let line = format_report_line(r, home.as_deref(), color);
+        let line = with_foreign_badge(
+            format_report_line(r, home.as_deref(), color),
+            r.foreign,
+            color,
+        );
         writeln!(out, "{line}")?;
     }
     Ok(problem_count)
@@ -78,7 +82,11 @@ pub fn print_pull_reports(
         if !opts.all && r.is_up_to_date() {
             continue;
         }
-        let line = format_pull_line(r, home.as_deref(), color);
+        let line = with_foreign_badge(
+            format_pull_line(r, home.as_deref(), color),
+            r.foreign,
+            color,
+        );
         writeln!(out, "{line}")?;
     }
     Ok(problem_count)
@@ -178,6 +186,14 @@ fn display_path(path: &Path, home: Option<&Path>) -> String {
         return format!("~{}{}", std::path::MAIN_SEPARATOR, stripped.display());
     }
     path.display().to_string()
+}
+
+fn with_foreign_badge(line: String, foreign: bool, color: bool) -> String {
+    if foreign {
+        format!("{line} [{}]", paint("foreign", "36", color))
+    } else {
+        line
+    }
 }
 
 fn paint(text: &str, code: &str, color: bool) -> String {

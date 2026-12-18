@@ -31,6 +31,7 @@ Example `config.toml`:
 ```toml
 roots = ["~/code", "/srv/work"]
 repos = ["~/code/special-project"]
+user_names = ["nobel-von-it", "nimirus"]
 ignore = ["/srv/work/old-legacy"]
 ignore_dirs = [".cache", "node_modules", "target", ".local"]
 timeout_secs = 15
@@ -39,6 +40,7 @@ jobs = 8
 
 - `roots` — existing directories to scan recursively for `.git` (either a directory or a worktree file).
 - `repos` — existing repositories registered explicitly (merged with scanned ones by `gim scan`).
+- `user_names` — git host usernames considered "ours" (owner of the first path segment in a remote URL). Defaults to `git config --global user.name`; use `gim users` to edit.
 - `ignore` — existing absolute repository paths to exclude.
 - `ignore_dirs` — directory names to skip during traversal.
 - `timeout_secs` — timeout for network operations (`fetch`, `pull`).
@@ -48,24 +50,28 @@ Paths in `roots`, `repos` and `ignore` must exist on disk; `gim init`, config pa
 
 `gim add <path>` checks that the path is a git repository, adds it to `repos` in the config and to the cache. `gim ignore <path>` adds a path to `ignore` and removes it from the cache.
 
+By default `gim check` and `gim pull` skip repositories whose remotes belong to someone else (for example a cloned `neovim` source): they are not checked, not counted as problems and not printed. Local-only repositories (no remotes) are always treated as ours. If `user_names` is empty, nothing is filtered. Pass `-a, --all` to include foreign repositories; they are marked with the `foreign` badge. `gim users add <name>` / `gim users remove <name>` / `gim users list` edit the owner list.
+
 ## Commands and flags
 
 ```text
 gim                     Check cached repositories (default command)
 gim check               Check cached repositories
-  -a, --all             Show clean repositories as well
+  -a, --all             Show clean and foreign repositories as well
   -f, --fetch           Fetch remotes before checking status
   -q, --quiet           Print nothing; return exit code only
       --short           Print only the number of problem repositories
       --paths           Print only absolute paths of problem repositories
 gim pull                Safe pull (clean repos only, ff-only)
-  -a, --all             Show up-to-date repositories as well
+  -a, --all             Include up-to-date and foreign repositories
   -q, --quiet           Print nothing; return exit code only
       --short           Print only the number of problem repositories
       --paths           Print only absolute paths of problem repositories
 gim scan                Rescan roots and update the cache
 gim init <root>...      Create a config with the given roots
 gim add <path>          Add an existing git repo to config and cache
+gim users [list]        Show owner names used by the default filter
+gim users add|remove <name>...  Edit owner names
 gim ignore <path>       Exclude a path from checks
 gim help                Show help
 gim --help              Show help

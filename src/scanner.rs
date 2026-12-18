@@ -228,6 +228,7 @@ mod tests {
         Config {
             roots: vec![root.to_path_buf()],
             repos: Vec::new(),
+            user_names: Vec::new(),
             ignore: Vec::new(),
             ignore_dirs: crate::config::default_ignore_dirs(),
             timeout_secs: 15,
@@ -298,6 +299,7 @@ mod tests {
         let cfg = Config {
             roots: vec![PathBuf::from("/tmp/definitely_missing_gim_dir")],
             repos: Vec::new(),
+            user_names: Vec::new(),
             ignore: Vec::new(),
             ignore_dirs: crate::config::default_ignore_dirs(),
             timeout_secs: 15,

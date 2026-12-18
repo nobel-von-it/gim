@@ -1,4 +1,5 @@
 use crate::GimError;
+use crate::git;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -7,6 +8,7 @@ use std::path::{Path, PathBuf};
 pub struct Config {
     pub roots: Vec<PathBuf>,
     pub repos: Vec<PathBuf>,
+    pub user_names: Vec<String>,
     pub ignore: Vec<PathBuf>,
     pub ignore_dirs: Vec<String>,
     pub timeout_secs: u64,
@@ -18,6 +20,7 @@ impl Default for Config {
         Self {
             roots: Vec::new(),
             repos: Vec::new(),
+            user_names: Vec::new(),
             ignore: Vec::new(),
             ignore_dirs: default_ignore_dirs(),
             timeout_secs: 15,
@@ -82,6 +85,10 @@ pub fn save_config(path: &Path, config: &Config) -> Result<(), GimError> {
     let mut out = String::new();
     out.push_str(&format!("roots = {}\n", toml_array_paths(&config.roots)));
     out.push_str(&format!("repos = {}\n", toml_array_paths(&config.repos)));
+    out.push_str(&format!(
+        "user_names = {}\n",
+        toml_array_strings(&config.user_names)
+    ));
     out.push_str(&format!("ignore = {}\n", toml_array_paths(&config.ignore)));
     out.push_str(&format!(
         "ignore_dirs = {}\n",
@@ -127,9 +134,14 @@ fn toml_string(s: &str) -> String {
 }
 
 pub fn parse_config(content: &str, home: &Path) -> Result<Config, GimError> {
-    let mut config = Config::default();
+    // Existing configs get the owner filter seeded from global git config.
+    let mut config = Config {
+        user_names: git::global_user_name(home),
+        ..Config::default()
+    };
     let mut seen_roots = false;
     let mut seen_repos = false;
+    let mut seen_user_names = false;
     let mut seen_ignore = false;
     let mut seen_ignore_dirs = false;
     let mut seen_timeout = false;
@@ -169,6 +181,14 @@ pub fn parse_config(content: &str, home: &Path) -> Result<Config, GimError> {
                 }
                 config.repos = repos;
                 seen_repos = true;
+            }
+            "user_names" | "user-names" => {
+                config.user_names = parse_string_array(value, line_no + 1)?
+                    .into_iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                seen_user_names = true;
             }
             "ignore" => {
                 let mut ignore = Vec::new();
@@ -217,6 +237,7 @@ pub fn parse_config(content: &str, home: &Path) -> Result<Config, GimError> {
     let _ = (
         seen_roots,
         seen_repos,
+        seen_user_names,
         seen_ignore,
         seen_ignore_dirs,
         seen_timeout,
@@ -631,6 +652,61 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_user_names_from_config() {
+        let tmp = TempDir::new("users");
+        let root = tmp.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let input = format!(
+            "roots = [\"{}\"]\nuser_names = [\"nobel-von-it\", \"nimirus\"]\n",
+            root.display()
+        );
+        let cfg = parse_config(&input, tmp.path()).unwrap();
+        assert_eq!(cfg.user_names, vec!["nobel-von-it", "nimirus"]);
+    }
+
+    #[test]
+    fn test_parse_user_names_accepts_dashed_key() {
+        let tmp = TempDir::new("users_dash");
+        let root = tmp.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let input = format!(
+            "roots = [\"{}\"]\nuser-names = [\"nobel-von-it\"]\n",
+            root.display()
+        );
+        let cfg = parse_config(&input, tmp.path()).unwrap();
+        assert_eq!(cfg.user_names, vec!["nobel-von-it"]);
+    }
+
+    #[test]
+    fn test_parse_user_names_defaults_from_global_git_config() {
+        let tmp = TempDir::new("users_default");
+        let root = tmp.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(tmp.path().join(".gitconfig"), "[user]\n\tname = tester\n").unwrap();
+        let input = format!("roots = [\"{}\"]\n", root.display());
+        let cfg = parse_config(&input, tmp.path()).unwrap();
+        assert_eq!(cfg.user_names, vec!["tester"]);
+    }
+
+    #[test]
+    fn test_save_config_includes_user_names() {
+        let tmp = TempDir::new("users_save");
+        let root = tmp.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let cfg = Config {
+            roots: vec![root],
+            user_names: vec!["nobel-von-it".to_string(), "nimirus".to_string()],
+            ..Config::default()
+        };
+        let path = tmp.path().join("config.toml");
+        save_config(&path, &cfg).unwrap();
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(content.contains("user_names = [\"nobel-von-it\", \"nimirus\"]"));
+        let parsed = parse_config(&content, tmp.path()).unwrap();
+        assert_eq!(parsed.user_names, cfg.user_names);
+    }
+
+    #[test]
     fn test_normalize_components_resolves_parent_dirs() {
         assert_eq!(
             normalize_components(Path::new("/tmp/a/b/../c/./d")),
@@ -658,13 +734,13 @@ mod tests {
     fn test_init_config_rejects_missing_root() {
         let tmp = TempDir::new("init");
         let config_path = tmp.path().join("config.toml");
-        let err = init_config(&config_path, &[tmp.path().join("missing")]).unwrap_err();
+        let err = init_config(&config_path, &[tmp.path().join("missing")], &[]).unwrap_err();
         assert!(err.to_string().contains("does not exist"), "{err}");
         assert!(!config_path.exists());
     }
 }
 
-pub fn init_config(path: &Path, roots: &[PathBuf]) -> Result<(), GimError> {
+pub fn init_config(path: &Path, roots: &[PathBuf], user_names: &[String]) -> Result<(), GimError> {
     if path.exists() {
         return Err(GimError::Config(format!(
             "config already exists at {}",
@@ -676,6 +752,7 @@ pub fn init_config(path: &Path, roots: &[PathBuf]) -> Result<(), GimError> {
     }
     let config = Config {
         roots: roots.to_vec(),
+        user_names: user_names.to_vec(),
         ..Config::default()
     };
     save_config(path, &config)
