@@ -1,0 +1,283 @@
+mod config;
+mod git;
+mod output;
+mod runner;
+mod scanner;
+
+use std::env;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+#[derive(Debug)]
+pub enum GimError {
+    Config(String),
+    Io(String),
+    Args(String),
+    Git(String),
+    Timeout(String),
+}
+
+impl std::fmt::Display for GimError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GimError::Config(msg) => write!(f, "config error: {msg}"),
+            GimError::Io(msg) => write!(f, "io error: {msg}"),
+            GimError::Args(msg) => write!(f, "argument error: {msg}"),
+            GimError::Git(msg) => write!(f, "git error: {msg}"),
+            GimError::Timeout(msg) => write!(f, "timeout: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for GimError {}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("gim: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run() -> Result<ExitCode, GimError> {
+    let mut args = env::args().skip(1);
+    let Some(first) = args.next() else {
+        return cmd_check(Vec::new());
+    };
+
+    match first.as_str() {
+        "scan" => {
+            if args.next().is_some() {
+                return Err(GimError::Args("usage: gim scan".to_string()));
+            }
+            cmd_scan()?;
+            Ok(ExitCode::from(0))
+        }
+        "ignore" => {
+            let path = args
+                .next()
+                .ok_or_else(|| GimError::Args("usage: gim ignore <path>".to_string()))?;
+            if args.next().is_some() {
+                return Err(GimError::Args("usage: gim ignore <path>".to_string()));
+            }
+            cmd_ignore(PathBuf::from(path))?;
+            Ok(ExitCode::from(0))
+        }
+        "init" => {
+            let roots: Vec<PathBuf> = args.map(PathBuf::from).collect();
+            if roots.is_empty() {
+                return Err(GimError::Args(
+                    "usage: gim init <root> [root...]".to_string(),
+                ));
+            }
+            cmd_init(&roots)
+        }
+        "check" => {
+            let rest: Vec<String> = args.collect();
+            cmd_check(rest)
+        }
+        "pull" => {
+            let rest: Vec<String> = args.collect();
+            cmd_pull(rest)
+        }
+        "-h" | "--help" => {
+            print_help();
+            Ok(ExitCode::from(0))
+        }
+        "-V" | "--version" => {
+            println!("gim {}", env!("CARGO_PKG_VERSION"));
+            Ok(ExitCode::from(0))
+        }
+        s if s.starts_with('-') => {
+            // default command is check; treat flags as check flags
+            let mut rest = vec![s.to_string()];
+            rest.extend(args);
+            cmd_check(rest)
+        }
+        other => Err(GimError::Args(format!("unknown command: {other}"))),
+    }
+}
+
+fn cmd_init(roots: &[PathBuf]) -> Result<ExitCode, GimError> {
+    let home = config::home_dir()?;
+    let normalized: Vec<PathBuf> = roots
+        .iter()
+        .map(|r| config::expand_tilde(&r.to_string_lossy(), &home))
+        .collect();
+    let config_path = config::default_config_path()?;
+    config::init_config(&config_path, &normalized)?;
+    println!("created {}", config_path.display());
+    println!(
+        "roots: {}",
+        normalized
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    Ok(ExitCode::from(0))
+}
+
+fn cmd_scan() -> Result<(), GimError> {
+    let config_path = config::default_config_path()?;
+    let config = config::load_config(&config_path)?;
+    let repos = scanner::scan_roots(&config)?;
+    let cache_path = config::default_cache_path()?;
+    scanner::write_cache(&cache_path, &repos)?;
+    for repo in repos {
+        println!("{}", repo.display());
+    }
+    Ok(())
+}
+
+fn cmd_ignore(path: PathBuf) -> Result<(), GimError> {
+    let config_path = config::default_config_path()?;
+    let mut config = config::load_config(&config_path)?;
+    let normalized = config::normalize_input_path(&path)?;
+    if !config.ignore.iter().any(|p| p == &normalized) {
+        config.ignore.push(normalized.clone());
+        config.ignore.sort();
+        config.ignore.dedup();
+        config::save_config(&config_path, &config)?;
+    }
+
+    let cache_path = config::default_cache_path()?;
+    if cache_path.exists() {
+        let mut cached = scanner::read_cache(&cache_path)?;
+        cached.retain(|p| p != &normalized);
+        scanner::write_cache(&cache_path, &cached)?;
+    }
+    println!("ignored {}", normalized.display());
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct CheckOptions {
+    output: output::OutputOptions,
+    fetch: bool,
+}
+
+fn cmd_check(args: Vec<String>) -> Result<ExitCode, GimError> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print_help();
+        return Ok(ExitCode::from(0));
+    }
+    let opts = parse_check_args(&args)?;
+    let config_path = config::default_config_path()?;
+    let config = config::load_config(&config_path)?;
+    let cache_path = config::default_cache_path()?;
+    let repos = scanner::read_cache(&cache_path)?;
+    let reports = runner::run_check(
+        &repos,
+        config.jobs,
+        opts.fetch,
+        Duration::from_secs(config.timeout_secs),
+    );
+    let mut stdout = std::io::stdout();
+    let problem_count = output::print_reports(&reports, opts.output, &mut stdout)
+        .map_err(|e| GimError::Io(format!("failed to write output: {e}")))?;
+    if problem_count == 0 {
+        Ok(ExitCode::from(0))
+    } else {
+        Ok(ExitCode::from(1))
+    }
+}
+
+fn cmd_pull(args: Vec<String>) -> Result<ExitCode, GimError> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print_help();
+        return Ok(ExitCode::from(0));
+    }
+    let opts = parse_pull_args(&args)?;
+    let config_path = config::default_config_path()?;
+    let config = config::load_config(&config_path)?;
+    let cache_path = config::default_cache_path()?;
+    let repos = scanner::read_cache(&cache_path)?;
+    let reports = runner::run_pull(&repos, &config);
+    let mut stdout = std::io::stdout();
+    let problem_count = output::print_pull_reports(&reports, opts, &mut stdout)
+        .map_err(|e| GimError::Io(format!("failed to write output: {e}")))?;
+    if problem_count == 0 {
+        Ok(ExitCode::from(0))
+    } else {
+        Ok(ExitCode::from(1))
+    }
+}
+
+fn parse_check_args(args: &[String]) -> Result<CheckOptions, GimError> {
+    let mut opts = CheckOptions::default();
+    for arg in args {
+        match arg.as_str() {
+            "-a" | "--all" => opts.output.all = true,
+            "-q" | "--quiet" => opts.output.quiet = true,
+            "--short" => opts.output.short = true,
+            "--paths" => opts.output.paths = true,
+            "-f" | "--fetch" => opts.fetch = true,
+            "-h" | "--help" => {
+                // handled in cmd_check
+            }
+            _ => return Err(GimError::Args(format!("unknown flag for check: {arg}"))),
+        }
+    }
+    let mode_count = [opts.output.quiet, opts.output.short, opts.output.paths]
+        .iter()
+        .filter(|&&v| v)
+        .count();
+    if mode_count > 1 {
+        return Err(GimError::Args(
+            "flags --quiet, --short and --paths are mutually exclusive".to_string(),
+        ));
+    }
+    Ok(opts)
+}
+
+fn parse_pull_args(args: &[String]) -> Result<output::OutputOptions, GimError> {
+    let mut opts = output::OutputOptions::default();
+    for arg in args {
+        match arg.as_str() {
+            "-a" | "--all" => opts.all = true,
+            "-q" | "--quiet" => opts.quiet = true,
+            "--short" => opts.short = true,
+            "--paths" => opts.paths = true,
+            "-h" | "--help" => {}
+            _ => return Err(GimError::Args(format!("unknown flag for pull: {arg}"))),
+        }
+    }
+    let mode_count = [opts.quiet, opts.short, opts.paths]
+        .iter()
+        .filter(|&&v| v)
+        .count();
+    if mode_count > 1 {
+        return Err(GimError::Args(
+            "flags --quiet, --short and --paths are mutually exclusive".to_string(),
+        ));
+    }
+    Ok(opts)
+}
+
+fn print_help() {
+    println!("gim - git repository radar\n");
+    println!("Usage:");
+    println!("  gim                 Check cached repos (default)");
+    println!("  gim check [options] Check cached repos");
+    println!("  gim pull [options]  Safely pull clean repos (ff-only)");
+    println!("  gim init <root>...  Create config with given roots (first run)");
+    println!("  gim scan            Scan roots from config and update cache");
+    println!("  gim ignore <path>   Add path to config ignore and remove from cache");
+    println!();
+    println!("Check options:");
+    println!("  -a, --all           Show clean repos too");
+    println!("  -f, --fetch         Fetch remotes before status (network)");
+    println!("  -q, --quiet         No output, exit code only (0=clean, 1=problems)");
+    println!("      --short         Print only problem count");
+    println!("      --paths         Print only absolute paths of problem repos");
+    println!();
+    println!("Pull options:");
+    println!("  -a, --all           Show up-to-date repos too");
+    println!("  -q, --quiet         No output, exit code only");
+    println!("      --short         Print only problem count");
+    println!("      --paths         Print only absolute paths of problem repos");
+}
