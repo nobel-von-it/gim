@@ -93,7 +93,7 @@ fn run() -> Result<ExitCode, GimError> {
             let rest: Vec<String> = args.collect();
             cmd_pull(rest)
         }
-        "-h" | "--help" => {
+        "help" | "-h" | "--help" => {
             print_help();
             Ok(ExitCode::from(0))
         }
@@ -112,11 +112,10 @@ fn run() -> Result<ExitCode, GimError> {
 }
 
 fn cmd_init(roots: &[PathBuf]) -> Result<ExitCode, GimError> {
-    let home = config::home_dir()?;
     let normalized: Vec<PathBuf> = roots
         .iter()
-        .map(|r| config::expand_tilde(&r.to_string_lossy(), &home))
-        .collect();
+        .map(|root| config::normalize_input_path(root))
+        .collect::<Result<_, _>>()?;
     let config_path = config::default_config_path()?;
     config::init_config(&config_path, &normalized)?;
     println!("created {}", config_path.display());
@@ -321,6 +320,7 @@ fn print_help() {
     println!("  gim scan            Scan roots from config and update cache");
     println!("  gim add <path>      Add an existing git repo to config and cache");
     println!("  gim ignore <path>   Add path to config ignore and remove from cache");
+    println!("  gim help            Show help");
     println!();
     println!("Check options:");
     println!("  -a, --all           Show clean repos too");

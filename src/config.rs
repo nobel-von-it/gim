@@ -149,7 +149,9 @@ pub fn parse_config(content: &str, home: &Path) -> Result<Config, GimError> {
             "roots" => {
                 let mut roots = Vec::new();
                 for s in parse_string_array(value, line_no + 1)? {
-                    let path = expand_tilde(&s, home);
+                    let expanded = expand_tilde(&s, home);
+                    let path =
+                        absolute_path(&expanded).map_err(|e| add_line_context(e, line_no + 1))?;
                     validate_existing_dir(&path).map_err(|e| add_line_context(e, line_no + 1))?;
                     roots.push(path);
                 }
@@ -159,7 +161,9 @@ pub fn parse_config(content: &str, home: &Path) -> Result<Config, GimError> {
             "repos" => {
                 let mut repos = Vec::new();
                 for s in parse_string_array(value, line_no + 1)? {
-                    let path = expand_tilde(&s, home);
+                    let expanded = expand_tilde(&s, home);
+                    let path =
+                        absolute_path(&expanded).map_err(|e| add_line_context(e, line_no + 1))?;
                     validate_existing_dir(&path).map_err(|e| add_line_context(e, line_no + 1))?;
                     repos.push(path);
                 }
@@ -169,7 +173,9 @@ pub fn parse_config(content: &str, home: &Path) -> Result<Config, GimError> {
             "ignore" => {
                 let mut ignore = Vec::new();
                 for s in parse_string_array(value, line_no + 1)? {
-                    let path = expand_tilde(&s, home);
+                    let expanded = expand_tilde(&s, home);
+                    let path =
+                        absolute_path(&expanded).map_err(|e| add_line_context(e, line_no + 1))?;
                     validate_existing_path(&path).map_err(|e| add_line_context(e, line_no + 1))?;
                     ignore.push(path);
                 }
@@ -385,17 +391,38 @@ fn validate_path(path: &Path, require_dir: bool) -> Result<(), GimError> {
     }
 }
 
-pub fn normalize_input_path(path: &Path) -> Result<PathBuf, GimError> {
-    let home = home_dir()?;
-    let as_str = path.to_string_lossy();
-    let expanded = expand_tilde(&as_str, &home);
-    let normalized = if expanded.is_absolute() {
-        expanded
+/// Makes a path absolute and resolves `.` / `..` lexically.
+/// Does not touch the filesystem, so it works for paths that do not exist yet.
+pub fn absolute_path(path: &Path) -> Result<PathBuf, GimError> {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
     } else {
         let cwd = env::current_dir()
             .map_err(|e| GimError::Io(format!("failed to get current dir: {e}")))?;
-        cwd.join(expanded)
+        cwd.join(path)
     };
+    Ok(normalize_components(&joined))
+}
+
+fn normalize_components(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut result = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                result.pop();
+            }
+            other => result.push(other.as_os_str()),
+        }
+    }
+    result
+}
+
+pub fn normalize_input_path(path: &Path) -> Result<PathBuf, GimError> {
+    let home = home_dir()?;
+    let expanded = expand_tilde(&path.to_string_lossy(), &home);
+    let normalized = absolute_path(&expanded)?;
     validate_existing_path(&normalized)?;
     Ok(normalized)
 }
@@ -601,6 +628,22 @@ mod tests {
         assert!(content.contains(&format!("repos = [\"{}\"]", repo.display())));
         let parsed = parse_config(&content, tmp.path()).unwrap();
         assert_eq!(parsed.repos, vec![repo]);
+    }
+
+    #[test]
+    fn test_normalize_components_resolves_parent_dirs() {
+        assert_eq!(
+            normalize_components(Path::new("/tmp/a/b/../c/./d")),
+            PathBuf::from("/tmp/a/c/d")
+        );
+        assert_eq!(
+            normalize_components(Path::new("/../tmp")),
+            PathBuf::from("/tmp")
+        );
+        assert_eq!(
+            absolute_path(Path::new("/tmp/a/../b")).unwrap(),
+            PathBuf::from("/tmp/b")
+        );
     }
 
     #[test]

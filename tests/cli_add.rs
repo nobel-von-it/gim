@@ -42,6 +42,24 @@ fn run_gim(home: &Path, xdg_config: &Path, xdg_cache: &Path, args: &[&str]) -> O
         .unwrap()
 }
 
+fn run_gim_in(
+    home: &Path,
+    xdg_config: &Path,
+    xdg_cache: &Path,
+    cwd: &Path,
+    args: &[&str],
+) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_gim"))
+        .args(args)
+        .current_dir(cwd)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", xdg_config)
+        .env("XDG_CACHE_HOME", xdg_cache)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap()
+}
+
 fn out(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).to_string()
 }
@@ -172,6 +190,34 @@ fn test_add_rejects_missing_path() {
         before
     );
     assert!(!cache_path(&xdg_cache).exists());
+}
+
+#[test]
+fn test_add_absolutizes_relative_repo() {
+    let tmp = TempDir::new("add_abs");
+    let root = tmp.path().join("code");
+    let cwd = tmp.path().join("cwd");
+    let repo = tmp.path().join("outside_repo");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+    init_repo(&repo);
+    let (home, xdg_config, xdg_cache) = setup_with_config(tmp.path(), &root);
+
+    let result = run_gim_in(
+        &home,
+        &xdg_config,
+        &xdg_cache,
+        &cwd,
+        &["add", "../outside_repo"],
+    );
+    assert_eq!(result.status.code(), Some(0), "stderr: {}", err(&result));
+
+    let config = fs::read_to_string(config_path(&xdg_config)).unwrap();
+    assert!(
+        config.contains(&format!("repos = [\"{}\"]", repo.display())),
+        "config: {config}"
+    );
+    assert_eq!(cached_paths(&xdg_cache), vec![repo.display().to_string()]);
 }
 
 #[test]

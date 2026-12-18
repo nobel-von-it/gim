@@ -44,7 +44,7 @@ jobs = 8
 - `timeout_secs` — timeout for network operations (`fetch`, `pull`).
 - `jobs` — maximum number of parallel checks.
 
-Paths in `roots`, `repos` and `ignore` must exist on disk; `gim init`, config parsing and `gim ignore <path>` fail with exit code `2` on missing paths. `roots` and `repos` must be directories.
+Paths in `roots`, `repos` and `ignore` must exist on disk; `gim init`, config parsing and `gim ignore <path>` fail with exit code `2` on missing paths. `roots` and `repos` must be directories. Relative paths (including `../`) are resolved against the current working directory and stored as absolute paths.
 
 `gim add <path>` checks that the path is a git repository, adds it to `repos` in the config and to the cache. `gim ignore <path>` adds a path to `ignore` and removes it from the cache.
 
@@ -67,6 +67,7 @@ gim scan                Rescan roots and update the cache
 gim init <root>...      Create a config with the given roots
 gim add <path>          Add an existing git repo to config and cache
 gim ignore <path>       Exclude a path from checks
+gim help                Show help
 gim --help              Show help
 gim --version           Print version
 ```

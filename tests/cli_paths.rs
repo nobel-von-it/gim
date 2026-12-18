@@ -42,6 +42,24 @@ fn run_gim(home: &Path, xdg_config: &Path, xdg_cache: &Path, args: &[&str]) -> O
         .unwrap()
 }
 
+fn run_gim_in(
+    home: &Path,
+    xdg_config: &Path,
+    xdg_cache: &Path,
+    cwd: &Path,
+    args: &[&str],
+) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_gim"))
+        .args(args)
+        .current_dir(cwd)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", xdg_config)
+        .env("XDG_CACHE_HOME", xdg_cache)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap()
+}
+
 fn err(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).to_string()
 }
@@ -176,6 +194,48 @@ fn test_scan_rejects_missing_ignore_from_config() {
         msg.contains(&missing.display().to_string()),
         "stderr: {msg}"
     );
+}
+
+#[test]
+fn test_init_absolutizes_relative_root() {
+    let tmp = TempDir::new("init_abs");
+    let (home, xdg_config, xdg_cache) = env_paths(tmp.path());
+    let cwd = tmp.path().join("cwd");
+    let target = tmp.path().join("code").join("nested");
+    fs::create_dir_all(&cwd).unwrap();
+    fs::create_dir_all(&target).unwrap();
+
+    let out = run_gim_in(
+        &home,
+        &xdg_config,
+        &xdg_cache,
+        &cwd,
+        &["init", "../code/nested"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", err(&out));
+    let content = fs::read_to_string(config_path(&xdg_config)).unwrap();
+    assert!(
+        content.contains(&format!("\"{}\"", target.display())),
+        "config: {content}"
+    );
+    assert!(!content.contains("../"), "config: {content}");
+}
+
+#[test]
+fn test_config_parses_relative_root_from_cwd() {
+    let tmp = TempDir::new("config_abs");
+    let (home, xdg_config, xdg_cache) = env_paths(tmp.path());
+    let cwd = tmp.path().join("cwd");
+    let code = tmp.path().join("code");
+    let repo = code.join("repo");
+    fs::create_dir_all(&cwd).unwrap();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    write_config(&xdg_config, &[Path::new("../code")], &[]);
+
+    let out = run_gim_in(&home, &xdg_config, &xdg_cache, &cwd, &["scan"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", err(&out));
+    let cache = fs::read_to_string(xdg_cache.join("gim").join("repos")).unwrap();
+    assert_eq!(cache.trim(), repo.display().to_string());
 }
 
 #[test]

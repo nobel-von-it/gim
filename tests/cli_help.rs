@@ -67,6 +67,10 @@ fn test_help_and_version() {
     assert!(help.contains("gim init"));
     assert!(help.contains("--fetch"));
 
+    let h2 = run(&["help"], &home, &xdg_config, &xdg_cache);
+    assert_eq!(h2.status.code(), Some(0));
+    assert!(out(&h2).contains("Usage:"));
+
     let v = run(&["--version"], &home, &xdg_config, &xdg_cache);
     assert_eq!(v.status.code(), Some(0));
     assert!(out(&v).trim().starts_with("gim "));
