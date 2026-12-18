@@ -12,6 +12,20 @@ pub struct OutputOptions {
     pub paths: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Group {
+    Clean,
+    Dirty,
+    Foreign,
+}
+
+#[derive(Debug)]
+struct Line {
+    group: Group,
+    name: String,
+    rest: String,
+}
+
 pub fn print_reports(
     reports: &[RepoReport],
     opts: OutputOptions,
@@ -37,18 +51,22 @@ pub fn print_reports(
 
     let color = use_color();
     let home = env::var_os("HOME").map(std::path::PathBuf::from);
-
-    for r in reports {
-        if !opts.all && !r.is_problem() {
-            continue;
-        }
-        let line = with_foreign_badge(
-            format_report_line(r, home.as_deref(), color),
-            r.foreign,
-            color,
-        );
-        writeln!(out, "{line}")?;
-    }
+    let lines: Vec<Line> = reports
+        .iter()
+        .filter(|r| opts.all || r.is_problem())
+        .map(|r| {
+            let group = if r.foreign {
+                Group::Foreign
+            } else if r.is_problem() {
+                Group::Dirty
+            } else {
+                Group::Clean
+            };
+            let (name, rest) = format_report_line(r, home.as_deref(), color);
+            Line { group, name, rest }
+        })
+        .collect();
+    print_lines(&lines, out)?;
     Ok(problem_count)
 }
 
@@ -77,19 +95,39 @@ pub fn print_pull_reports(
 
     let color = use_color();
     let home = env::var_os("HOME").map(std::path::PathBuf::from);
-
-    for r in reports {
-        if !opts.all && r.is_up_to_date() {
-            continue;
-        }
-        let line = with_foreign_badge(
-            format_pull_line(r, home.as_deref(), color),
-            r.foreign,
-            color,
-        );
-        writeln!(out, "{line}")?;
-    }
+    let lines: Vec<Line> = reports
+        .iter()
+        .filter(|r| opts.all || !r.is_up_to_date())
+        .map(|r| {
+            let group = if r.foreign {
+                Group::Foreign
+            } else if r.is_problem() {
+                Group::Dirty
+            } else {
+                Group::Clean
+            };
+            let (name, rest) = format_pull_line(r, home.as_deref(), color);
+            Line { group, name, rest }
+        })
+        .collect();
+    print_lines(&lines, out)?;
     Ok(problem_count)
+}
+
+fn print_lines(lines: &[Line], out: &mut dyn Write) -> io::Result<()> {
+    let mut sorted: Vec<&Line> = lines.iter().collect();
+    sorted.sort_by(|a, b| a.group.cmp(&b.group).then_with(|| a.name.cmp(&b.name)));
+
+    let width = lines.iter().map(|l| l.name.len()).max().unwrap_or(0);
+    let mut current: Option<Group> = None;
+    for line in sorted {
+        if current.is_some_and(|g| g != line.group) {
+            writeln!(out)?;
+        }
+        current = Some(line.group);
+        writeln!(out, "{:<width$} {}", line.name, line.rest)?;
+    }
+    Ok(())
 }
 
 fn use_color() -> bool {
@@ -99,20 +137,23 @@ fn use_color() -> bool {
     io::stdout().is_terminal()
 }
 
-fn format_report_line(report: &RepoReport, home: Option<&Path>, color: bool) -> String {
+/// Returns the repository name and the rest of the status line separately,
+/// so the name can be padded to a common width.
+fn format_report_line(report: &RepoReport, home: Option<&Path>, color: bool) -> (String, String) {
+    let name = display_name(&report.path);
     let path = display_path(&report.path, home);
-    match &report.state {
+    let rest = match &report.state {
         CheckState::Missing => {
             let badge = paint("missing", "31", color);
-            format!("{path} [{badge}]")
+            format!("[{badge}]")
         }
         CheckState::Error(msg) => {
             let badge = paint("error", "31", color);
-            format!("{path} [{badge}] {msg}")
+            format!("[{badge}] {msg}")
         }
         CheckState::Timeout(msg) => {
             let badge = paint("timeout", "31", color);
-            format!("{path} [{badge}] {msg}")
+            format!("[{badge}] {msg}")
         }
         CheckState::Status(status) => {
             let branch = match &status.branch {
@@ -141,39 +182,40 @@ fn format_report_line(report: &RepoReport, home: Option<&Path>, color: bool) -> 
             if badges.is_empty() {
                 badges.push(paint("clean", "32", color));
             }
-            format!("{path} ({branch}) {}", badges.join(" "))
+            format!("({branch}) {}", badges.join(" "))
         }
-    }
+    };
+    let rest = with_foreign_badge(rest, report.foreign, color);
+    (name, format!("{path} {rest}"))
 }
 
-fn format_pull_line(report: &PullReport, home: Option<&Path>, color: bool) -> String {
+fn format_pull_line(report: &PullReport, home: Option<&Path>, color: bool) -> (String, String) {
+    let name = display_name(&report.path);
     let path = display_path(&report.path, home);
-    match &report.state {
+    let rest = match &report.state {
         PullState::Updated { commits } => {
-            format!(
-                "{path} [{}]",
-                paint(&format!("updated (+{commits})"), "32", color)
-            )
+            format!("[{}]", paint(&format!("updated (+{commits})"), "32", color))
         }
-        PullState::UpToDate => format!("{path} [{}]", paint("up-to-date", "32", color)),
+        PullState::UpToDate => format!("[{}]", paint("up-to-date", "32", color)),
         PullState::Skipped(reason) => {
-            format!(
-                "{path} [{}]",
-                paint(&format!("skipped: {reason}"), "33", color)
-            )
+            format!("[{}]", paint(&format!("skipped: {reason}"), "33", color))
         }
-        PullState::Diverged => format!("{path} [{}]", paint("diverged", "31", color)),
-        PullState::Timeout(msg) => format!("{path} [{}] {}", paint("timeout", "31", color), msg),
+        PullState::Diverged => format!("[{}]", paint("diverged", "31", color)),
+        PullState::Timeout(msg) => format!("[{}] {msg}", paint("timeout", "31", color)),
         PullState::AuthNetwork(msg) => {
-            format!(
-                "{path} [{}] {}",
-                paint("auth/network error", "31", color),
-                msg
-            )
+            format!("[{}] {msg}", paint("auth/network error", "31", color))
         }
-        PullState::Missing => format!("{path} [{}]", paint("missing", "31", color)),
-        PullState::Error(msg) => format!("{path} [{}] {}", paint("error", "31", color), msg),
-    }
+        PullState::Missing => format!("[{}]", paint("missing", "31", color)),
+        PullState::Error(msg) => format!("[{}] {msg}", paint("error", "31", color)),
+    };
+    let rest = with_foreign_badge(rest, report.foreign, color);
+    (name, format!("{path} {rest}"))
+}
+
+fn display_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
 }
 
 fn display_path(path: &Path, home: Option<&Path>) -> String {
@@ -201,5 +243,64 @@ fn paint(text: &str, code: &str, color: bool) -> String {
         format!("\x1b[{code}m{text}\x1b[0m")
     } else {
         text.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::{Branch, RepoStatus};
+    use crate::runner::CheckState;
+    use std::path::PathBuf;
+
+    fn report(path: &str, branch: &str, dirty: bool, foreign: bool) -> RepoReport {
+        let status = RepoStatus {
+            branch: Branch::Named(branch.to_string()),
+            has_upstream: true,
+            ahead: 0,
+            behind: 0,
+            staged: 0,
+            unstaged: if dirty { 1 } else { 0 },
+            untracked: 0,
+            conflicts: 0,
+            stash_count: 0,
+        };
+        RepoReport {
+            path: PathBuf::from(path),
+            state: CheckState::Status(status),
+            foreign,
+        }
+    }
+
+    #[test]
+    fn test_aligned_sorted_and_grouped_output() {
+        let reports = vec![
+            report("/home/u/Git/zzz", "main", true, false),
+            report("/home/u/Git/a", "main", false, false),
+            report("/home/u/Git/really_long_name", "main", false, false),
+            report("/home/u/Git/foreign_one", "main", true, true),
+            report("/home/u/Git/foreign_two", "main", true, true),
+        ];
+        let mut buf = Vec::new();
+        print_reports(
+            &reports,
+            OutputOptions {
+                all: true,
+                ..Default::default()
+            },
+            &mut buf,
+        )
+        .unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 7); // 5 repos + 2 blank separators
+        assert!(lines[0].starts_with("a                "), "{lines:?}");
+        assert!(lines[1].starts_with("really_long_name "), "{lines:?}");
+        assert!(lines[2].is_empty());
+        assert!(lines[3].starts_with("zzz              "), "{lines:?}");
+        assert!(lines[4].is_empty());
+        assert!(lines[5].starts_with("foreign_one      "), "{lines:?}");
+        assert!(lines[6].starts_with("foreign_two      "), "{lines:?}");
+        assert!(lines[5].contains("foreign"), "{lines:?}");
     }
 }
